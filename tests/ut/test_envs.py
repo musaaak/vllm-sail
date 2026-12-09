@@ -69,6 +69,7 @@ BOOL_DEFAULTS = {
     "PPU_KV_MXFP8": False,
     "PPU_KV_NVFP4": False,
     "FUSED_ATTN_PER_TOKEN_SCALE": False,
+    "MOONCAKE_EP_RECV_HOOK": False,
 }
 INT_DEFAULTS = {
     "STEP5_DSA_PREFILL_QUERY_TILE": 0,
@@ -77,6 +78,7 @@ INT_DEFAULTS = {
     "KPOOL_MAX_DENSE_POOLS": 1 << 21,
     "STEP5_DSA_SCORE_MAX_BYTES": 1 << 30,
     "DEEPEP_LL_MAX_TOKENS": 0,
+    "MOONCAKE_EP_BUFFER_MB": 0,
 }
 BACKENDS = ("MOE_BACKEND", "DENSE_BACKEND")
 # String env vars with a non-None default and no legacy VLLM_PPU_* alias.

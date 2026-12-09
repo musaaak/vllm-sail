@@ -65,6 +65,10 @@ mxfp4.install()
 step5_kv_transfer_mooncake.install()
 simulated_router_graphs.install()
 sharegpt_input_len.install()
+# Adds the mooncake_ep backend switches the deepep factory branch reads.
+from vllm_sail.patch.enhancement import mooncake_ep  # noqa: F401
+
+mooncake_ep.install()
 
 # After generic quantization adapters, before runtime calls consume tuned configs.
 from vllm_sail.patch.enhancement import triton_moe  # noqa: F401

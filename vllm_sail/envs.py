@@ -97,6 +97,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT: str | None = None
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
+    VLLM_SAIL_MOONCAKE_EP_RECV_HOOK: bool = False
+    VLLM_SAIL_MOONCAKE_EP_BUFFER_MB: int = 0
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
     # Backward-compatible Python attributes; all reads resolve SAIL first.
@@ -634,6 +636,25 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "collective chunks."
         ),
         getter=_int("VLLM_SAIL_DEEPEP_LL_MAX_TOKENS", 0),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_MOONCAKE_EP_RECV_HOOK",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Use the MooncakeEP low-latency deferred receive hook for "
+            "compute/comm overlap; `0` keeps the event-based baseline."
+        ),
+    ),
+    _positive_int_spec(
+        "VLLM_SAIL_MOONCAKE_EP_BUFFER_MB",
+        section="Backend selection",
+        default=0,
+        default_display="0 (auto)",
+        description=(
+            "Override the MooncakeEP sailSHMEM buffer size in MiB; unset (0) "
+            "uses Buffer.get_ep_buffer_size_hint."
+        ),
     ),
     # -- DeepSeek V4.1 -----------------------------------------------------
     _choice_spec(

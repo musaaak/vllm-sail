@@ -363,36 +363,36 @@ def _maybe_make_prepare_finalize_body(
         )
 
     elif moe.use_mooncake_ep_kernels:
-        assert quant_config is not None
-        global_to_physical = physical_to_global = local_expert_global_ids = None
+        # PPU MODIFICATION: begin
+        # PPU drives the Mooncake sailSHMEM LL transport (DeepEP LL semantics),
+        # not the upstream capacity-based Mooncake EP API. bf16 dispatch only:
+        # mxfp4/int8 activations are quantized locally after dispatch, and fp8
+        # needs hidden % 512 == 0 (Kimi K3.1 routed hidden 3584 does not).
         if routing_tables is not None:
-            (
-                global_to_physical,
-                physical_to_global,
-                local_expert_global_ids,
-            ) = routing_tables
+            raise NotImplementedError(
+                "MooncakeEP on PPU does not support EPLB routing tables yet"
+            )
         all_to_all_args = dict(
             max_num_tokens_per_dp_rank=moe.max_num_tokens,
             token_hidden_size=moe.hidden_dim,
-            num_local_experts=moe.num_local_experts,
+            num_ep_ranks=all2all_manager.world_size,
+            num_global_experts=moe.num_experts,
+            num_local_experts=moe.num_experts // all2all_manager.world_size,
         )
         handle = all2all_manager.get_handle(all_to_all_args)
 
-        # Note: We may want to use FP8 dispatch just to reduce
-        # data movement.
-        use_fp8_dispatch = (
-            quant_config.quant_dtype == current_platform.fp8_dtype()
-            and quant_config.block_shape == MOONCAKE_EP_QUANT_BLOCK_SHAPE
+        from vllm_sail.model_executor.layers.fused_moe.prepare_finalize.mooncake_ep import (
+            MooncakeEPPrepareAndFinalize,
         )
 
         prepare_finalize = MooncakeEPPrepareAndFinalize(
             handle,
+            active_ranks=all2all_manager.active_ranks,
             max_tokens_per_rank=moe.max_num_tokens,
-            num_dispatchers=all2all_manager.max_num_ep_ranks,
-            expert_capacity=moe.num_local_experts * all2all_manager.max_num_ep_ranks,
-            use_fp8_dispatch=use_fp8_dispatch,
-            global_to_physical=global_to_physical,
+            num_dispatchers=all2all_manager.world_size,
+            use_fp8_dispatch=False,
         )
+        # PPU MODIFICATION: end
 
     elif moe.use_nixl_ep_kernels:
         assert quant_config is not None
@@ -452,6 +452,12 @@ def maybe_roundup_layer_hidden_size(hidden_size, act_dtype, moe_parallel_config)
         )
 
         return DeepEPLLPrepareAndFinalize.maybe_roundup_layer_hidden_size(hidden_size)
+    if current_platform.is_ppu() and moe_parallel_config.use_mooncake_ep_kernels:
+        from vllm_sail.model_executor.layers.fused_moe.prepare_finalize.mooncake_ep import (
+            MooncakeEPPrepareAndFinalize,
+        )
+
+        return MooncakeEPPrepareAndFinalize.maybe_roundup_layer_hidden_size(hidden_size)
     return _upstream_roundup(hidden_size, act_dtype, moe_parallel_config)
 
 
