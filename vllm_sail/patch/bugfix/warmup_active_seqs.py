@@ -308,6 +308,25 @@ def install() -> None:
 
     from vllm.v1.worker.gpu import warmup
 
+    # The copied bodies bind to upstream's live globals. Newer vLLM inlined
+    # _num_draft_slots and dropped _pack_prefill_lens/_WarmupBlockIds, so a
+    # blind install would NameError during kernel warmup; skip instead.
+    missing = [
+        name
+        for name in ("_num_draft_slots", "_pack_prefill_lens", "_WarmupBlockIds")
+        if not hasattr(warmup, name)
+    ]
+    if missing:
+        from vllm.logger import init_logger
+
+        init_logger(__name__).warning(
+            "Skipping warmup_active_seqs patch: upstream warmup no longer "
+            "provides %s; the copied bodies target the pinned vLLM.",
+            ", ".join(missing),
+        )
+        _installed = True
+        return
+
     patch(_MODULE, "_cap_num_warmup_reqs", reason=_REASON, remove_when=_REMOVE)(
         bind_body(_cap_num_warmup_reqs, warmup)
     )

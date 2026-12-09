@@ -1,12 +1,70 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the V2 KV sizing batch that precedes MiniMax DSpark serving."""
 
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.bugfix import warmup_active_seqs as fix
+
+
+def _fake_warmup_env(monkeypatch, fake_warmup):
+    """Stand in for vllm so install() runs on bare CPU."""
+    warnings = []
+    monkeypatch.setitem(sys.modules, "vllm", NS())
+    monkeypatch.setitem(sys.modules, "vllm.v1", NS())
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker", NS())
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu", NS(warmup=fake_warmup))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.logger",
+        NS(init_logger=lambda name: NS(warning=lambda msg, *a: warnings.append(msg % a))),
+    )
+    monkeypatch.setattr(fix, "_installed", False)
+    return warnings
+
+
+def test_install_skips_when_upstream_helpers_removed(monkeypatch):
+    # Dec 8 vllm inlined _num_draft_slots and dropped the other two helpers.
+    fake = NS(_warmup_token_ids=object(), _run_step=object())
+    warnings = _fake_warmup_env(monkeypatch, fake)
+    calls = []
+    monkeypatch.setattr(fix, "patch", lambda *a, **k: calls.append(a))
+
+    fix.install()
+
+    assert calls == []
+    assert fix._installed
+    assert len(warnings) == 1
+    for name in ("_num_draft_slots", "_pack_prefill_lens", "_WarmupBlockIds"):
+        assert name in warnings[0]
+    # Idempotent: a second call neither warns again nor patches.
+    fix.install()
+    assert len(warnings) == 1
+
+
+def test_install_patches_when_helpers_present(monkeypatch):
+    fake = NS(
+        _num_draft_slots=object(),
+        _pack_prefill_lens=object(),
+        _WarmupBlockIds=object(),
+    )
+    warnings = _fake_warmup_env(monkeypatch, fake)
+    calls = []
+    monkeypatch.setattr(fix, "bind_body", lambda body, module: body)
+    monkeypatch.setattr(
+        fix, "patch", lambda *a, **k: lambda replacement: calls.append((a, replacement))
+    )
+
+    fix.install()
+
+    assert warnings == []
+    assert fix._installed
+    assert len(calls) == 5
+    assert calls[0][0][1] == "_cap_num_warmup_reqs"
+    assert all(c[0][1] == "run_mixed_prefill_decode_warmup" for c in calls[1:])
 
 
 @pytest.mark.requires_runtime
