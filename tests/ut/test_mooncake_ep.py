@@ -711,29 +711,39 @@ def test_install_keeps_native_switches_on_renamed_config(modules):
 
 
 def test_preload_runtime_gates(monkeypatch):
-    wiring = load_patch(WIRING)
+    preload = load_patch("vllm_sail/mooncake_preload.py")
     probed = []
     monkeypatch.setattr(
-        wiring.importlib.util, "find_spec", lambda name: probed.append(name)
+        preload.importlib.util, "find_spec", lambda name: probed.append(name)
     )
     monkeypatch.delenv("SAILSHMEM_DIR", raising=False)
     monkeypatch.setenv("PPU_EP_BACKEND", "ppu-ll")
-    wiring.preload_runtime()
+    preload.preload_runtime()
     assert probed == []
 
     monkeypatch.setenv("SAILSHMEM_DIR", "/nonexistent")
     monkeypatch.setenv("PPU_EP_BACKEND", "native")
-    wiring.preload_runtime()
+    preload.preload_runtime()
     assert probed == []
 
     monkeypatch.setenv("PPU_EP_BACKEND", "ppu-ll")
-    monkeypatch.setattr(wiring.importlib.util, "find_spec", lambda name: None)
-    wiring.preload_runtime()  # runtime absent: no import attempted, no raise
+    monkeypatch.setattr(preload.importlib.util, "find_spec", lambda name: None)
+    preload.preload_runtime()  # runtime absent: no import attempted, no raise
 
-    monkeypatch.setattr(wiring.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(preload.importlib.util, "find_spec", lambda name: object())
     monkeypatch.setitem(sys.modules, "mooncake_ppu_ll", NS())
-    wiring.preload_runtime()
+    preload.preload_runtime()
     assert sys.modules["mooncake_ppu_ll"] is not None
+
+
+def test_preload_runs_at_package_import():
+    # Upstream's module-scope has_deep_ep() import beats the enhancement
+    # patches, so the preload must fire from vllm_sail/__init__ itself.
+    from tests.support.source import PACKAGE_ROOT
+
+    src = (PACKAGE_ROOT / "vllm_sail" / "__init__.py").read_text()
+    assert "from vllm_sail.mooncake_preload import preload_runtime" in src
+    assert "_mooncake_preload()" in src
 
 
 def test_manager_restores_ppu_ll_jit(monkeypatch):

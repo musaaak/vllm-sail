@@ -14,12 +14,6 @@ reroute that the attention `forward_ppu` additions rely on).
 
 from vllm_sail.patch.enhancement import platform_predicates  # noqa: F401  (must be first)
 
-# Must run before any submodule pulls in deep_ep (deepep_ll prepare-finalize
-# imports it at module scope): GNU-unique JIT symbols bind to the first load.
-from vllm_sail.patch.enhancement.mooncake_ep import preload_runtime as _mooncake_preload
-
-_mooncake_preload()
-
 from vllm_sail.patch.enhancement import cumem
 from vllm_sail.patch.enhancement import pynccl  # noqa: F401  (before communicators)
 from vllm_sail.patch.enhancement import import_gates  # noqa: F401  (before kernel consumers)

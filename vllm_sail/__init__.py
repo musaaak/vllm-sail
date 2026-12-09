@@ -19,6 +19,12 @@ from vllm_sail.logger import configure_sail_logging
 
 configure_sail_logging()
 
+# Must beat upstream's module-scope has_deep_ep() import (fused_moe
+# all2all_utils): GNU-unique JIT symbols bind to the first extension loaded.
+from vllm_sail.mooncake_preload import preload_runtime as _mooncake_preload  # noqa: E402
+
+_mooncake_preload()
+
 from vllm_sail.version import __version__, __version_tuple__  # noqa: E402
 
 __all__ = [
