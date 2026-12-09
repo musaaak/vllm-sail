@@ -91,9 +91,24 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
     def get_handle(self, kwargs):
         from mooncake.mooncake_ep_buffer import Buffer
 
+        self._restore_ppu_ll_jit()
         buffer_kwargs = self._make_all2all_kwargs(**kwargs)
         logger.debug("MooncakeEP all2all args %s", buffer_kwargs)
         return self.handle_cache.get_or_create(buffer_kwargs, Buffer)
+
+    @staticmethod
+    def _restore_ppu_ll_jit() -> None:
+        # deep_ep and mooncake_ppu_ll vendor the same deep_ep::jit with
+        # GNU-unique symbols, so the last init_jit call owns the process-wide
+        # include-path/compiler state. Importing deep_ep (sail's deepep_ll
+        # prepare-finalize does at module scope) re-points that state at
+        # deep_ep's CUDA-flavor headers; restore mooncake's HGCC JIT before
+        # the Buffer compiles its kernels.
+        from mooncake import ep
+
+        init_jit = getattr(getattr(ep, "backend_module", None), "init_jit", None)
+        if init_jit is not None:
+            init_jit()
 
     # The LL transport is RDMA/IBGDA based; no SMs are used for communication.
     def max_sms_used(self) -> int | None:

@@ -708,3 +708,43 @@ def test_install_keeps_native_switches_on_renamed_config(modules):
     assert pc.all2all_backend == "mooncake_ep"
     assert a2a.DeepEPLLAll2AllManager is OrigLLManager
     assert comm.all2all_backend == "mooncake_ep"
+
+
+def test_preload_runtime_gates(monkeypatch):
+    wiring = load_patch(WIRING)
+    probed = []
+    monkeypatch.setattr(
+        wiring.importlib.util, "find_spec", lambda name: probed.append(name)
+    )
+    monkeypatch.delenv("SAILSHMEM_DIR", raising=False)
+    monkeypatch.setenv("PPU_EP_BACKEND", "ppu-ll")
+    wiring.preload_runtime()
+    assert probed == []
+
+    monkeypatch.setenv("SAILSHMEM_DIR", "/nonexistent")
+    monkeypatch.setenv("PPU_EP_BACKEND", "native")
+    wiring.preload_runtime()
+    assert probed == []
+
+    monkeypatch.setenv("PPU_EP_BACKEND", "ppu-ll")
+    monkeypatch.setattr(wiring.importlib.util, "find_spec", lambda name: None)
+    wiring.preload_runtime()  # runtime absent: no import attempted, no raise
+
+    monkeypatch.setattr(wiring.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setitem(sys.modules, "mooncake_ppu_ll", NS())
+    wiring.preload_runtime()
+    assert sys.modules["mooncake_ppu_ll"] is not None
+
+
+def test_manager_restores_ppu_ll_jit(monkeypatch):
+    calls = []
+    ep = NS(backend_module=NS(init_jit=lambda: calls.append("init_jit")))
+    monkeypatch.setitem(sys.modules, "mooncake", NS(ep=ep))
+    restore = function(MANAGER, "MooncakeEPAll2AllManager._restore_ppu_ll_jit", {})
+    restore()
+    assert calls == ["init_jit"]
+
+    # Non-ppu-ll backend module without init_jit: no-op, no raise.
+    monkeypatch.setitem(sys.modules, "mooncake", NS(ep=NS(backend_module=NS())))
+    restore()
+    assert calls == ["init_jit"]
