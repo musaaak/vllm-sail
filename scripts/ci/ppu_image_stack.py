@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 TORCH_OVERRIDE = {
-    "torch_archive_url": "https://art-pub.eng.t-head.cn/artifactory/apackage/daily/ppu.2v2_release/latest/PPU_SDK_PYPI/pytorch/ppu_sdk_hggcrt3-pytorch2.13.0-ubuntu2404-py312.tar.gz",
+    "torch_archive_url": os.environ.get("SAIL_TORCH_ARCHIVE_URL", ""),
     "torch_archive_sha256": "63e23fedca52f1039b2deac29aa37d7b88d8ba7413f9b5600d223ffb095ec1f7",
     "torch_wheel_sha256": "24a95ab1e6bbc9d8dd61a4347020dd1975e7bdfb06e2110bbc618874a8675760",
 }
@@ -127,6 +127,11 @@ def copy_verified(source, destination, expected):
 
 
 def install_torch(sdk):
+    if not TORCH_OVERRIDE["torch_archive_url"]:
+        raise ValueError(
+            "SAIL_TORCH_ARCHIVE_URL must point at the content-pinned torch archive"
+        )
+
     def preserved():
         return {
             "sdk_sha256": tree_digest(sdk, excluded=("rtccache",)),

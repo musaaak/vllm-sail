@@ -661,9 +661,10 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
 
 
 @pytest.fixture
-def image_stack():
+def image_stack(monkeypatch):
     import importlib.util
 
+    monkeypatch.setenv("SAIL_TORCH_ARCHIVE_URL", "https://example.invalid/torch.tar.gz")
     path = ROOT / "scripts/ci/ppu_image_stack.py"
     assert path.is_file(), "image stack fingerprint helper is missing"
     spec = importlib.util.spec_from_file_location("image_stack", path)
@@ -852,7 +853,7 @@ def test_image_stack_cli_capture_verify_and_refuse_mutation(tmp_path):
 
 def test_torch_override_is_content_pinned(image_stack):
     assert image_stack.TORCH_OVERRIDE == {
-        "torch_archive_url": "https://art-pub.eng.t-head.cn/artifactory/apackage/daily/ppu.2v2_release/latest/PPU_SDK_PYPI/pytorch/ppu_sdk_hggcrt3-pytorch2.13.0-ubuntu2404-py312.tar.gz",
+        "torch_archive_url": "https://example.invalid/torch.tar.gz",
         "torch_archive_sha256": "63e23fedca52f1039b2deac29aa37d7b88d8ba7413f9b5600d223ffb095ec1f7",
         "torch_wheel_sha256": "24a95ab1e6bbc9d8dd61a4347020dd1975e7bdfb06e2110bbc618874a8675760",
     }

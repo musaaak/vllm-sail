@@ -144,7 +144,7 @@ unset VLLM_VERSION VLLM_VERSION_OVERRIDE
 unset SETUPTOOLS_SCM_PRETEND_VERSION SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM
 unset VLLM_USE_PRECOMPILED VLLM_USE_PRECOMPILED_RUST
 unset VLLM_PRECOMPILED_WHEEL_LOCATION
-# envsetup.sh repoints pip at an internal mirror (art.eng.t-head.cn) that is
+# envsetup.sh repoints pip at an internal mirror that is
 # unreachable from the CI build environment; force the public Aliyun PyPI mirror after the
 # SDK env is sourced. Override with SAIL_PIP_INDEX_URL.
 if ((PREPARED_ENV == 0)); then
