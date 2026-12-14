@@ -112,9 +112,9 @@ presets:
       features:
         spec_decoding: false
     args: []
-  prefill_light_perf:
+  TP_prefill_only:
     hardware: zhenwu_m890
-    select:
+    select: &perf_target
       features:
         tool_calling: false
         reasoning: false
@@ -152,7 +152,91 @@ presets:
       - --case
       - prefill_100k=102400
       - --output-json
-      - prefill.json
+      - forward.json
+  TP_decode_only: &tp_decode_only
+    hardware: zhenwu_m890
+    select: *perf_target
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      - --max-model-len=132224
+      - --max-num-batched-tokens=256
+      - --max-num-seqs=32
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "decode_bs1_ctx32k=1@32769",
+      --case, "decode_bs8_ctx32k=8*1@32769",
+      --case, "decode_bs32_ctx32k=32*1@32769",
+      --case, "decode_bs1_ctx128k=1@131073",
+      --case, "decode_bs8_ctx128k=8*1@131073",
+      --case, "decode_bs32_ctx128k=32*1@131073",
+      --output-json, forward.json
+    ]
+  # Mixed case names count only decodes. Each batch adds one prefill per rank.
+  TP_mixed:
+    hardware: zhenwu_m890
+    select: *perf_target
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      - --max-model-len=132224
+      - --max-num-batched-tokens=4096
+      - --max-num-seqs=33
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "mixed_bs1_ctx32k=2048,1@32769",
+      --case, "mixed_bs8_ctx32k=2048,8*1@32769",
+      --case, "mixed_bs32_ctx32k=2048,32*1@32769",
+      --case, "mixed_bs1_ctx128k=2048,1@131073",
+      --case, "mixed_bs8_ctx128k=2048,8*1@131073",
+      --case, "mixed_bs32_ctx128k=2048,32*1@131073",
+      --output-json, forward.json
+    ]
+  TP_cached: &tp_cached
+    hardware: zhenwu_m890
+    select: *perf_target
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      - --max-model-len=132224
+      - --max-num-batched-tokens=2048
+      - --max-num-seqs=1
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "cached_bs1_ctx32k=1024@33792",
+      --case, "cached_bs1_ctx128k=1024@132096",
+      --output-json, forward.json
+    ]
+  TP_chunked:
+    <<: *tp_cached
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "chunked_bs1_ctx32k=1024@33792c",
+      --case, "chunked_bs1_ctx128k=1024@132096c",
+      --output-json, forward.json
+    ]
+  TP_verify:
+    <<: *tp_decode_only
+    select: &perf_verify
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: dspark
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --exclude-drafter, --iters, "20", --samples, "5",
+      --case, "verify_bs1_ctx32k=6@32774:5",
+      --case, "verify_bs8_ctx32k=8*6@32774:5",
+      --case, "verify_bs32_ctx32k=32*6@32774:5",
+      --case, "verify_bs1_ctx128k=6@131078:5",
+      --case, "verify_bs8_ctx128k=8*6@131078:5",
+      --case, "verify_bs32_ctx128k=32*6@131078:5",
+      --output-json, forward.json
+    ]
   decode:
     remove_args:
       - --tensor-parallel-size

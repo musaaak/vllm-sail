@@ -9,7 +9,13 @@ accuracy_gate:
   save_per_question: true
 tiers:
   light_perf:
-    preset: prefill_light_perf
+    presets:
+      - TP_prefill_only
+      - TP_decode_only
+      - TP_mixed
+      - TP_cached
+      - TP_chunked
+      - TP_verify
   fast_sanity:
     dummy_weights: true
     # Segmented 40-layer stack (20 encoder + 20 decoder): `auto` infers full layers via `deepseek_v41`.

@@ -252,7 +252,7 @@ enabling the default-branch cron fan-out.
 
 In the **PPU accuracy nightly** Action, set `models` to
 `light_perf:<policy-slug>` and build wheels from the selected ref. Use
-`light_perf:deepseek-v4.1-flash` to run the DeepSeek-V4.1-Flash TP8 prefill
+`light_perf:deepseek-v4.1-flash` to run the DeepSeek-V4.1-Flash TP8
 cases on eight M890 devices. The same selector accepts policies with multiple
 [Light Perf presets](tests/ppu/AUTHORING.md#light-perf).
 The Actions summary shows the measured latency, baseline and change for every
@@ -279,25 +279,22 @@ and `results/forward.json` before committing any medians. Rerun the complete
 presets with capture disabled to verify the regression gate.
 
 To see the complete M890 benchmark command before running it, resolve the
-policy's `prefill_light_perf` preset from the repository root.
+policy's `TP_prefill_only` preset from the repository root.
 
 ```bash
 python3 scripts/ci/ppu_recipe.py resolve \
   --recipe recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml \
   --policy tests/ppu/policy/models/deepseek-v4.1-flash.yaml \
-  --tier light_perf | python3 -c 'import json, shlex, sys; print(shlex.join(json.load(sys.stdin)["argv"]))'
+  --tier light_perf --preset TP_prefill_only | python3 -c 'import json, shlex, sys; print(shlex.join(json.load(sys.stdin)["argv"]))'
 ```
 
-The four `--case` arguments come from `presets.prefill_light_perf.command`.
+The four `--case` arguments come from `presets.TP_prefill_only.command`.
 They run in one TP8 invocation using the default variant's MXFP4 checkpoint.
 To preview the command with a mounted checkpoint, add `--model-dir /path/to/checkpoint`
 to the resolver invocation.
 
-To capture a replacement baseline on M890, run the recipe container entrypoint
-with verified wheels, `TIER=light_perf` and `PPU_LIGHT_PERF_CAPTURE_BASELINE=true`.
-For a mounted export, set `PPU_LIGHT_PERF_LOCAL_CHECKPOINT` to its absolute
-path. Review the timing results and promote `deepseek-v4.1-flash-light-perf.json`
-from `$RESULTS_DIR/results/` to `tests/e2e/perf/baselines/890p/`.
+The prefill baseline is `deepseek-v4.1-flash-tp-prefill-only-light-perf.json`.
+Only promote reviewed measurements for the corresponding preset.
 
 ## Reporting issues
 
