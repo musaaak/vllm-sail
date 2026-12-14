@@ -52,11 +52,13 @@ from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
     prepare_ppu_fp8_weights,
 )
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
+    ScaleFormat,
     downcast_to_mxfp4,
 )
 from vllm_sail.utils.deep_gemm import (
     DeepGemmQuantScaleFMT,
     activation_and_mul,
+    dg_has_renamed_entries,
     get_activation_mode,
     get_deep_gemm_config,
     get_mk_alignment_for_contiguous_layout,
@@ -64,6 +66,7 @@ from vllm_sail.utils.deep_gemm import (
     has_fused_act_quant,
     is_deep_gemm_supported,
     is_ppu_15,
+    is_ppu_17,
     m_grouped_bf16_gemm_nt_nopad,
     m_grouped_fp4_gemm_nt_fused,
     m_grouped_fp4_gemm_nt_nopad,
@@ -95,6 +98,21 @@ if not NVTX_PROFILE:
 
     def th_nvtx_range_pop():
         pass
+
+
+def _downcast_mxfp4_act(act_out: torch.Tensor, axis: int = 1):
+    """MXFP4 activation downcast with the platform-correct scale format.
+
+    The unified PPU 1.7 DeepGEMM line consumes float32 gran-32 activation
+    scales (the GEMM wrapper decodes raw uint8 E8M0 and the library packs
+    them); the uint16 col-major pairs are the legacy-arch consumption
+    format. PPU 1.0/1.5 and the 2.6-line PPU 1.7 keep the default verbatim.
+    """
+    if is_ppu_17() and dg_has_renamed_entries():
+        return downcast_to_mxfp4(
+            act_out, axis=axis, scale_format=ScaleFormat.UINT8_ROW_MAJOR
+        )
+    return downcast_to_mxfp4(act_out, axis=axis)
 
 
 def _valid_deep_gemm_shape(M: int, N: int, K: int) -> bool:
@@ -288,6 +306,27 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
             (kInt4Static32, None),
             (kMxfp4Static, None),
         ]
+        if (weight_key, activation_key) == (
+            kFp8StaticChannelSym,
+            kFp8DynamicTokenSym,
+        ) and is_ppu_17():
+            # DeepGEMM 2.6 on SM90 only accepts 128-block K-granularity scales
+            # (csrc/apis/gemm.hpp:519 wants [m, k/128]); channelwise FP8 hands
+            # it one scale per token. Let the oracle pick the portable Triton
+            # MoE experts for that recipe on PPU 1.7. Blockwise FP8, INT8,
+            # INT4 and MXFP4 keep this backend, and PPU 1.0/1.5 are unchanged.
+            return False
+        if is_ppu_17() and (weight_key, activation_key) in (
+            (kInt8StaticChannelSym, kInt8DynamicTokenSym),
+            (kInt4Static32, None),
+            (kMxfp4Static, None),
+        ):
+            # No vendor DeepGEMM line serves these grouped entries on PPU 1.7:
+            # the unified line narrows them to legacy architectures (arch9 hits
+            # DG_HOST_UNREACHABLE), and the 2.6-line build exposes no
+            # m_grouped_gemm_{w4a16,int8}* names at all (device-probed). Fail
+            # closed on PPU 1.7 so the oracle picks a portable backend.
+            return False
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
@@ -692,6 +731,13 @@ class PPUDeepGemmExpertsW4FA16MMA(PPUDeepGemmExperts):
         # w4fa16_mma requires sm90+ on PPU; disable on sm80
         if current_platform.is_device_capability((8, 0)):
             return False
+        if is_ppu_17():
+            # No vendor DeepGEMM line serves the w4a16 grouped entries on PPU
+            # 1.7: the unified line narrows them to legacy architectures and
+            # the 2.6-line build does not export m_grouped_gemm_w4a16* names
+            # at all (device-probed).  Fail closed so the oracle picks a
+            # portable backend.
+            return False
         return is_deep_gemm_supported()
 
     @staticmethod
@@ -889,6 +935,14 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
+    def _supports_bias() -> bool:
+        # The unified PPU 1.7 contiguous entry has no bias epilogue and the
+        # wrapper raises on bias; reject biased MXFP4 at selection on unified
+        # V900 so biased models (e.g. GPT-OSS) fall to a portable backend
+        # instead of failing in forward.
+        return not (is_ppu_17() and dg_has_renamed_entries())
+
+    @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation in [
             MoEActivation.SILU,
@@ -987,7 +1041,7 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
             act_out,
             input,
         )
-        a_q, a_scale = downcast_to_mxfp4(act_out, axis=1)
+        a_q, a_scale = _downcast_mxfp4_act(act_out, axis=1)
         return a_q, a_scale
 
     def apply(
@@ -1032,8 +1086,15 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
 
         # The fused path replaces `deepgemm_moe_permute` + nopad GEMM1 by a single
         # kernel pass (`moe_align_block_size` + gather-read fused GEMM1).
+        # PPU 1.7 never takes it: on the unified DeepGEMM line the legacy fp4
+        # fused entry and the generic moe_align_block_size are legacy-arch
+        # only, and on the 2.6 line the mxfp4 alignment getter returns 128 so
+        # M_sum exceeds topk_ids.numel(), which violates the fused contract
+        # below. V900 keeps the aligned-permute + unified-contiguous path (or
+        # the legacy raw-count nopad path on the 2.6 line).
         use_fused_path = (
             ppu_envs.VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED
+            and not is_ppu_17()
             and expert_map is None
             # The fused fp4 MoE kernel only implements the bias-free epilogue.
             and self.quant_config._w1.bias is None
@@ -1150,7 +1211,7 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
                 input=mm1_out.view(-1, N),
                 swiglu_limit=self.gemm1_clamp_limit,
             )
-            a2q, a2q_scale = downcast_to_mxfp4(act_out, axis=1)
+            a2q, a2q_scale = _downcast_mxfp4_act(act_out, axis=1)
         else:
             quant_out = _resize_cache(
                 workspace13.view(dtype=torch.uint8),
@@ -1162,6 +1223,10 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
 
         # for mxfp4, K is hidden_size // 2, need to set `K * 2` here
         mm2_out = _resize_cache(workspace2, (M_sum, K * 2))
+        # GEMM2 shares GEMM1's permuted M-aligned layout (same expert_ids as
+        # m_indices). On the unified PPU 1.7 line this routes through the
+        # contiguous entry; the GEMM2 entry choice (contiguous vs the
+        # dual-fused topk=1 convention) is pending library-owner confirmation.
         m_grouped_fp4_gemm_nt_nopad(
             (a2q, a2q_scale),
             (w2, self.w2_scale),

@@ -454,6 +454,26 @@ def install() -> None:
         w2_weight_scale = torch.nn.Parameter(
             preprocess_mxfp4_scales(w2_weight_scale), requires_grad=False
         )
+        # PPU 1.7 unified DeepGEMM line: the unified fp4 entries validate
+        # prepacked int32 UE8M0 weight scales, not the legacy uint16
+        # col-major pairs. Prepack once at load time (library-test
+        # convention); activation scales stay float32 and are packed per
+        # call by the library.
+        from vllm_sail.utils.deep_gemm import (
+            dg_has_renamed_entries,
+            is_ppu_17,
+            mxfp4_scales_to_ppu17_packed,
+        )
+
+        if is_ppu_17() and dg_has_renamed_entries():
+            w13_weight_scale = torch.nn.Parameter(
+                mxfp4_scales_to_ppu17_packed(w13_weight_scale.data, w13_weight),
+                requires_grad=False,
+            )
+            w2_weight_scale = torch.nn.Parameter(
+                mxfp4_scales_to_ppu17_packed(w2_weight_scale.data, w2_weight),
+                requires_grad=False,
+            )
         return (
             w13_weight,
             w2_weight,

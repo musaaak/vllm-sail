@@ -414,7 +414,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     const int thread_row_in_warp = threadIdx.x / THREADS_PER_ROW;
     const int thread_row = warp_base_row + thread_row_in_warp;
 
-#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
+#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900 && VLLM_SAIL_PDL_AVAILABLE
     // PDL permits early launch, but logits/metadata still depend on the producer.
     hggcGridDependencySynchronize();
     hggcTriggerProgrammaticLaunchCompletion();
@@ -767,7 +767,7 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
     config.stream = stream;
     hggcLaunchAttribute attr{};
     attr.id = hggcLaunchAttributeProgrammaticStreamSerialization;
-    attr.val.programmaticStreamSerializationAllowed = 1;
+    attr.val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED;
     config.attrs = &attr;
     config.numAttrs = use_pdl ? 1 : 0;
     // A separate instantiation for the full-warp redux.sync selection leaves the code generation of the existing

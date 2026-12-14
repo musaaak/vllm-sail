@@ -241,6 +241,87 @@ def test_rust_artifact_gate_follows_upstream_declarations(
         assert "Local Rust artifact: vllm/vllm-rs" in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("advertises_v900", "expected_arch"),
+    [(True, "ppu_15;ppu_10;ppu_17"), (False, "ppu_15;ppu_10")],
+)
+def test_build_script_default_arch_probes_the_selected_compiler(
+    tmp_path, advertises_v900, expected_arch
+) -> None:
+    # PPU MODIFICATION: review scenario on PR #590 (comment 4869297241). The
+    # wheel entry point must choose the default architecture list from "$HGCC",
+    # the compiler it will actually build with, not from an hgcc on PATH: with
+    # a V900-capable compiler supplied only through HGCC and no hgcc on PATH,
+    # the wheel must include the V900 target; a compiler that does not
+    # advertise it must keep the fail-closed pre-V900 list.
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    compiler = sdk / "hgcc"
+    targets = "ppu_10 ppu_15 ppu_17" if advertises_v900 else "ppu_10 ppu_15"
+    compiler.write_text(f'#!/bin/sh\nprintf "targets: {targets}\\n"\nexit 0\n')
+    compiler.chmod(0o755)
+    manifest = tmp_path / "build-manifest.txt"
+    manifest.write_text("")
+    script = SCRIPT.read_text()
+    start = script.index("if ((PREPARED_ENV)); then\n    export PPU_SDK=")
+    end = script.index("unset TORCH_CUDA_ARCH_LIST", start)
+    header = 'fail() { printf "%s\\n" "$1" >&2; exit 97; }\n'
+    env = {
+        key: value for key, value in os.environ.items() if key != "PYTORCH_SAIL_ARCH"
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail", "-c", header + script[start:end]],
+        capture_output=True,
+        text=True,
+        env={
+            **env,
+            "PATH": "/usr/bin:/bin",
+            "PREPARED_ENV": "1",
+            "PPU_SDK": str(sdk),
+            "HGCC": str(compiler),
+            "MANIFEST": str(manifest),
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"pytorch_sail_arch={expected_arch}\n" in manifest.read_text()
+
+
+def test_build_script_keeps_an_explicit_arch_list_without_probing(tmp_path) -> None:
+    # A pinned PYTORCH_SAIL_ARCH must win over the default probe: the SDK
+    # setup still requires an executable compiler, but the probe must not
+    # consult it (a V900-advertising mock must not append ppu_17 here).
+    manifest = tmp_path / "build-manifest.txt"
+    manifest.write_text("")
+    script = SCRIPT.read_text()
+    start = script.index("if ((PREPARED_ENV)); then\n    export PPU_SDK=")
+    end = script.index("unset TORCH_CUDA_ARCH_LIST", start)
+    header = 'fail() { printf "%s\\n" "$1" >&2; exit 97; }\n'
+    sdk = tmp_path / "sdk"
+    compiler = sdk / "hgcc"
+    sdk.mkdir()
+    compiler.write_text(
+        '#!/bin/sh\nprintf "targets: ppu_10 ppu_15 ppu_17\\n"\nexit 0\n'
+    )
+    compiler.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "PYTORCH_SAIL_ARCH"}
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail", "-c", header + script[start:end]],
+        capture_output=True,
+        text=True,
+        env={
+            **env,
+            "PATH": "/usr/bin:/bin",
+            "PREPARED_ENV": "1",
+            "PPU_SDK": str(sdk),
+            "HGCC": str(compiler),
+            "PYTORCH_SAIL_ARCH": "ppu_10",
+            "MANIFEST": str(manifest),
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pytorch_sail_arch=ppu_10\n" in manifest.read_text()
+
+
 def test_image_build_captures_the_pinned_image_stack_before_building():
     text = SCRIPT.read_text()
     for forbidden in (

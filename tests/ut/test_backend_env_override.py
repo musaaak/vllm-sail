@@ -250,6 +250,9 @@ def _should_use_bf16_linear(chip: str, *, bias: bool, n: int = 64) -> bool:
         {
             "ppu_envs": ppu_envs,
             "torch": _TORCH,
+            # The extracted gate reads the module-level V900 probe bool;
+            # both test chips are pre-1.7, so the double is False.
+            "_IS_PPU_17": False,
             "_BF16_DENSE_DEEPGEMM_AVAILABLE": True,
             "_BF16_DENSE_ANY_N": platform.has_device_capability((8, 9)),
         },

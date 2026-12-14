@@ -466,6 +466,13 @@ int choose_split_v(int num_blocks, int cta_smem_bytes, int major, int num_sms,
   if (major < 9) {
     return 1;
   }
+#if defined(__HGGCCC__)
+  // PPU launches this kernel without cluster attributes (see the ordinary
+  // launch branch in launch_split), so the SplitV > 1 cluster DSMEM
+  // reduction must stay inactive; keep the single-CTA split.
+  // TODO(ppu_17): revisit together with V900 cluster/DSMEM validation.
+  return 1;
+#endif
   int sm_smem_bytes = 0;
   hggcDeviceGetAttribute(&sm_smem_bytes,
                          hggcDevAttrMaxSharedMemoryPerMultiprocessor, device);

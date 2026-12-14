@@ -2177,6 +2177,14 @@ def test_deep_gemm_experts_is_supported_config_end_to_end(
         activation_key,
         fmt,
     )
+    if not class_name.endswith("MXFP4") and deep_gemm.is_ppu_17():
+        # PPU 1.7 device probe: no DeepGEMM package line serves the INT8
+        # grouped entries here (the unified line narrows them to legacy archs,
+        # and the 2.6-line build exposes no m_grouped_gemm_int8* names), so
+        # the oracle must fail closed and route the scheme to the portable
+        # backend. Older generations keep the pre-patch acceptance verbatim.
+        assert supported is False
+        return
     assert supported is True, reason
 
     # Wrong activation format for the kernel must be rejected with a reason.

@@ -37,12 +37,14 @@ from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
     prepare_ppu_fp8_weights,
 )
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
+    ScaleFormat,
     downcast_to_mxfp4,
 )
 from vllm_sail.utils.deep_gemm import (
     DeepGemmQuantScaleFMT,
     activation_and_mul_masked,
     bf16_m_grouped_gemm_nt_masked,
+    dg_has_renamed_entries,
     fp4_m_grouped_gemm_nt_masked,
     fp8_fp4_m_grouped_gemm_nt_masked,
     fp8_m_grouped_gemm_nt_masked,
@@ -54,6 +56,7 @@ from vllm_sail.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
     is_deep_gemm_supported,
     is_ppu_15,
+    is_ppu_17,
     w4a16_m_grouped_gemm_nt_masked,
 )
 
@@ -1041,6 +1044,25 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
             (kInt4Static32, None),
             (kMxfp4Static, None),
         ]
+        if (weight_key, activation_key) == (
+            kFp8StaticChannelSym,
+            kFp8DynamicTokenSym,
+        ) and is_ppu_17():
+            # Same PPU 1.7 recipe boundary as the non-batched PPU experts: the
+            # masked grouped FP8 entry also requires [m, k/128] scales, so
+            # channelwise FP8 must use the portable batched Triton experts.
+            return False
+        if is_ppu_17() and (weight_key, activation_key) in (
+            (kInt8StaticChannelSym, kInt8DynamicTokenSym),
+            (kInt4Static32, None),
+            (kMxfp4Static, None),
+        ):
+            # No vendor DeepGEMM line serves these grouped entries on PPU 1.7:
+            # the unified line narrows them to legacy architectures (arch9 hits
+            # DG_HOST_UNREACHABLE), and the 2.6-line build exposes no
+            # m_grouped_gemm_{w4a16,int8}* names at all (device-probed). Fail
+            # closed on PPU 1.7 so the oracle picks a portable backend.
+            return False
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
@@ -1301,6 +1323,13 @@ class PPUBatchedDeepGemmExpertsW4FA16MMA(PPUBatchedDeepGemmExperts):
         # w4fa16_mma requires sm90+ on PPU; disable on sm80
         if current_platform.is_device_capability((8, 0)):
             return False
+        if is_ppu_17():
+            # No vendor DeepGEMM line serves the w4a16 grouped entries on PPU
+            # 1.7: the unified line narrows them to legacy architectures and
+            # the 2.6-line build does not export m_grouped_gemm_w4a16* names
+            # at all (device-probed).  Fail closed so the oracle picks a
+            # portable backend.
+            return False
         return is_deep_gemm_supported()
 
     @staticmethod
@@ -1451,6 +1480,14 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         return (weight_key, activation_key) == (kMxfp4Static, kMxfp4Dynamic)
 
     @staticmethod
+    def _supports_bias() -> bool:
+        # The unified PPU 1.7 masked entry has no bias epilogue and the
+        # wrapper raises on bias; reject biased MXFP4 at selection on
+        # unified V900 so biased models (e.g. GPT-OSS) fall to a portable
+        # backend instead of failing in forward.
+        return not (is_ppu_17() and dg_has_renamed_entries())
+
+    @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation in [
             MoEActivation.SILU,
@@ -1580,11 +1617,14 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         # mxfp4 quantisation.  The fused Triton kernel supports SILU,
         # SWIGLUOAI_UNINTERLEAVE (with clamp/alpha/beta) and SITU; other
         # activation variants fall back to a two-step approach.
+        # The unified PPU 1.7 line consumes raw uint8 row-major E8M0 scales
+        # (decoded in the GEMM wrapper), so the uint16-pair fused Triton
+        # output is not usable there; take the two-step fallback instead.
         if activation in (
             MoEActivation.SILU,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
             MoEActivation.SITU,
-        ):
+        ) and not (is_ppu_17() and dg_has_renamed_entries()):
             a2q, a2q_scale = silu_mul_mxfp4_quant_masked(
                 workspace1,
                 expert_num_tokens,
@@ -1611,7 +1651,15 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
                 workspace1,
                 valid_token_counts=expert_num_tokens,
             )
-            a2q, a2q_scale = downcast_to_mxfp4(act_out, axis=-1)
+            a2q, a2q_scale = downcast_to_mxfp4(
+                act_out,
+                axis=-1,
+                scale_format=(
+                    ScaleFormat.UINT8_ROW_MAJOR
+                    if is_ppu_17() and dg_has_renamed_entries()
+                    else ScaleFormat.UINT16_COL_MAJOR
+                ),
+            )
 
         # for mxfp4, output hidden_size = K * 2 (unpacked)
         fp4_m_grouped_gemm_nt_masked(

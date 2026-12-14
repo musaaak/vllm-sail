@@ -607,20 +607,21 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "once per process)."
         ),
     ),
-    # Compressed-KV record for the fused V4.1 path: True -> 288B NVFP4 record
-    # for the compressed cache only, while the sliding-window cache keeps the
-    # 528B MXFP8 record. Requires master switch, VLLM_SAIL_PPU_KV_MXFP8=1,
-    # capability 8.9 (ZW-M890P) and sliding_window % 8 == 0.
+    # INT8 W8A8 weights always use integer KV; this switch and its PPU aliases affect only non-INT8 weights.
+    # Non-INT8 weights default to compressed MXFP8/528B; NVFP4/288B requires opt-in.
+    # NVFP4 requires the main switch, 528B SWA main records, SM89 and sliding_window % 8 == 0.
     _bool_spec(
         "VLLM_SAIL_PPU_KV_NVFP4",
         section="DeepSeek V4.1",
         default=False,
         description=(
-            "Opt into a 288-byte NVFP4 record for the compressed KV cache "
-            "while keeping 528-byte MXFP8 for the sliding-window cache; "
-            "requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, "
-            "`VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu M890 (capability 8.9), and "
-            "`sliding_window % 8 == 0` (lossy)."
+            "Compressed KV encoding for non-INT8 W8A8 weights: unset or explicit `0` "
+            "selects MXFP8/528B; explicit `1` enables NVFP4/288B. "
+            "Explicit SAIL values override "
+            "PPU aliases. INT8 W8A8 weights always use integer KV regardless of this switch. "
+            "NVFP4 requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, "
+            "`VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu-M890 (capability 8.9) "
+            "and `sliding_window % 8 == 0` (lossy)."
         ),
     ),
     # Output FP8 scale format of the fused V4.1 norm-rope attention kernel.

@@ -232,6 +232,26 @@ def test_megamoe_targets_and_inherited_interfaces_exist_in_main(upstream_source_
     definition(upstream_model, "DeepseekV4MoE._init_mega_moe_experts")
 
 
+@pytest.mark.parametrize("epsilon", [0.0, 1e-6])
+def test_megamoe_rejects_fused_post_expert_norm(epsilon):
+    init = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.__init__", {})
+    assert inspect.signature(init).parameters["post_expert_norm_eps"].default is None
+    with pytest.raises(NotImplementedError, match="fused post-expert norm"):
+        init(
+            SimpleNamespace(),
+            SimpleNamespace(),
+            num_experts=1,
+            num_local_experts=1,
+            experts_start_idx=0,
+            top_k=1,
+            hidden_size=128,
+            intermediate_size=128,
+            activation="silu",
+            weight_format=0,
+            post_expert_norm_eps=epsilon,
+        )
+
+
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("method", ["__init__", "forward", "weight_loader"])
 def test_megamoe_signatures_accept_upstream_keywords(upstream_source_root, method):
@@ -458,8 +478,13 @@ def test_megamoe_api_reports_missing_required_functions_and_allows_retry(
     with pytest.raises(RuntimeError, match=missing):
         module.mega_moe_api(mode)
     setattr(api, missing, lambda: None)
-    assert module.mega_moe_api(mode) is api
-    assert module.mega_moe_api(mode) is api
+    view = module.mega_moe_api(mode)
+    assert module.mega_moe_api(mode) is view
+    if mode == "int8xint8":
+        # INT8 wraps the module to pin the pre-dispatch group size.
+        assert view.int8_int8_mega_moe is api.int8_int8_mega_moe
+    else:
+        assert view is api
     assert calls == ["deep_gemm.mega", "deep_gemm.mega"]
 
 
@@ -492,11 +517,14 @@ def test_megamoe_api_reports_all_missing_functions(
         ("bf16xfp4", 2304, 128, True),
         ("bf16xfp4", 2048, 0, False),
         ("bf16xfp4", 0, 128, False),
+        ("int8xint8", 2048, 256, True),
+        ("int8xint8", 5120, 2304, True),
+        ("int8xint8", 1024, 256, False),
+        ("int8xint8", 2048, 128, False),
         ("fp4xfp4", 1, None, True),
         ("fp8xfp4", 1, None, True),
         ("bf16xfp4", 1, None, True),
-        ("int8xint8", 2048, 256, True),
-        ("int8xint8", 2048, 128, False),
+        ("int8xint8", 1, None, True),
     ],
 )
 def test_megamoe_geometry_matches_wheel_contract(
@@ -531,6 +559,7 @@ def test_megamoe_unknown_geometry_still_checks_hardware_and_api(modules, missing
         current_platform=SimpleNamespace(
             is_ppu=lambda: missing != "ppu",
             has_device_capability=lambda *args, **kwargs: missing != "m890",
+            get_device_capability=lambda device_id: SimpleNamespace(major=8, minor=9),
         ),
     )
     modules(
@@ -540,7 +569,7 @@ def test_megamoe_unknown_geometry_still_checks_hardware_and_api(modules, missing
     modules("deep_gemm.mega")
     module = load_patch(_MEGAMOE_API)
     error = RuntimeError if missing == "api" else NotImplementedError
-    match = "API is missing" if missing == "api" else "requires Zhenwu M890"
+    match = "API is missing" if missing == "api" else "requires Zhenwu-M890"
     with pytest.raises(error, match=match):
         module.check_mega_moe_supported(SimpleNamespace(index=0), 1, None, "fp8xfp4")
 
@@ -549,13 +578,18 @@ def test_megamoe_unknown_geometry_still_checks_hardware_and_api(modules, missing
 def megamoe_platform_gate(modules):
     calls = []
     modules("vllm_sail.ops")
+    modules(
+        "vllm_sail.models.deepseek_v41.config",
+        normalize_expert_dtype=lambda config: None,
+        uses_int8_w8a8=lambda config: False,
+    )
     envs = modules("vllm_sail.envs", VLLM_SAIL_MEGA_MOE_MMA_TYPE="fp8xfp4")
+    api = load_patch(_MEGAMOE_API)
     modules(
         "vllm_sail.utils.deep_gemm_mega",
         check_mega_moe_supported=lambda *args: calls.append(args),
-        mma_type_for_expert_dtype=lambda dtype: (
-            "int8xint8" if dtype == "int8" else envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
-        ),
+        resolve_expert_dtype=api.resolve_expert_dtype,
+        mma_type_for_expert_dtype=api.mma_type_for_expert_dtype,
     )
     modules(
         "torch",
@@ -721,6 +755,161 @@ def test_fp8_megamoe_buffer_matches_kernel_activation():
     ]
 
 
+def test_megamoe_platform_gate_pins_int8_mode_for_int8_experts(megamoe_platform_gate):
+    gate, config, envs, calls = megamoe_platform_gate
+    # The configured MXFP4 mode must not leak into an INT8 checkpoint.
+    envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE = "fp8xfp4"
+    config.parallel_config.enable_eplb = False
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="deepseek_v41", hidden_size=5120, expert_dtype="int8"
+    )
+    gate(None, config)
+    assert calls == [(("cuda", 0), 5120, None, "int8xint8")]
+
+
+def test_megamoe_platform_gate_rejects_int8_with_eplb(megamoe_platform_gate):
+    gate, config, _, calls = megamoe_platform_gate
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="deepseek_v41", hidden_size=5120, expert_dtype="int8"
+    )
+    with pytest.raises(ValueError, match="INT8 MegaMoE does not yet support EPLB"):
+        gate(None, config)
+    assert calls == []
+
+
+def test_megamoe_mma_type_resolution(modules, monkeypatch):
+    modules(
+        "vllm_sail.models.deepseek_v41.config",
+        uses_int8_w8a8=lambda config: getattr(config, "w8a8", False),
+    )
+    envs = modules("vllm_sail.envs", VLLM_SAIL_MEGA_MOE_MMA_TYPE="fp8xfp4")
+    module = load_patch(_MEGAMOE_API)
+    w8a8 = SimpleNamespace(w8a8=True)
+    fp4 = SimpleNamespace(
+        w8a8=False,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(expert_dtype="fp4")
+        ),
+    )
+    assert module.resolve_expert_dtype(w8a8) == "int8"
+    assert module.resolve_expert_dtype(fp4) == "fp4"
+    assert module.resolve_expert_dtype(SimpleNamespace()) == "fp4"
+    assert module.mma_type_for_expert_dtype("int8") == "int8xint8"
+    assert module.mma_type_for_expert_dtype("fp4") == "fp8xfp4"
+    envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE = "int8xint8"
+    with pytest.raises(ValueError, match="requires INT8 experts"):
+        module.mma_type_for_expert_dtype("fp4")
+
+
+@pytest.mark.parametrize("w8a8", [False, True])
+@pytest.mark.parametrize("weight_format", ["mxfp4", "int8_channelwise"])
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_int8_constructor_normalizes_weight_and_kernel_formats(
+    modules, w8a8, weight_format, enable_eplb
+):
+    modules(
+        "vllm_sail.models.deepseek_v41.config",
+        uses_int8_w8a8=lambda config: config.w8a8,
+    )
+    modules("vllm_sail.envs", VLLM_SAIL_MEGA_MOE_MMA_TYPE="fp8xfp4")
+    api = load_patch(_MEGAMOE_API)
+    config = SimpleNamespace(
+        w8a8=w8a8,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(expert_dtype="fp4" if w8a8 else "int8")
+        ),
+        parallel_config=SimpleNamespace(enable_eplb=enable_eplb),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    init = function(
+        _MEGAMOE_IMPL,
+        f"{_MEGAMOE_CLASS}.__init__",
+        {
+            "torch": SimpleNamespace(
+                nn=SimpleNamespace(Module=SimpleNamespace(__init__=lambda _: None))
+            ),
+            "MEGA_MOE_MXFP4": "mxfp4",
+            "MEGA_MOE_INT8_CHANNELWISE": "int8_channelwise",
+            "MEGA_MOE_FP8_CHANNELWISE": "fp8_channelwise",
+            "MEGA_MOE_FORMATS": api.MEGA_MOE_FORMATS,
+            "resolve_expert_dtype": api.resolve_expert_dtype,
+            "mma_type_for_expert_dtype": api.mma_type_for_expert_dtype,
+            "mega_moe_kernel_kwargs": api.mega_moe_kernel_kwargs,
+            "EplbLayerState": SimpleNamespace,
+        },
+    )
+    registered = []
+    expert = SimpleNamespace(
+        _register_weight=lambda *args: registered.append(args),
+        parameters=lambda: (),
+        _check_runtime_supported=lambda: None,
+    )
+    kwargs = dict(
+        num_experts=2,
+        num_local_experts=1,
+        experts_start_idx=0,
+        top_k=1,
+        hidden_size=2048,
+        intermediate_size=256,
+        activation=SimpleNamespace(name="swiglu", alpha=1, beta=0, clamp=None),
+        weight_format=weight_format,
+        prefix="layer.experts",
+    )
+    if enable_eplb:
+        with pytest.raises(ValueError, match="INT8 MegaMoE does not yet support EPLB"):
+            init(expert, config, **kwargs)
+        assert registered == []
+        return
+    init(expert, config, **kwargs)
+    assert expert.weight_format == "int8_channelwise"
+    assert expert.mma_type == "int8xint8"
+    assert expert.mma_format.is_int8
+    assert expert.mma_format.kernel == "int8_int8_mega_moe"
+    assert registered == [
+        ("w13", (1, 512, 2048), None),
+        ("w2", (1, 2048, 256), None),
+    ]
+    assert config.compilation_config.static_forward_context["layer.experts"] is expert
+
+
+def test_megamoe_api_int8_pins_pre_dispatch_group_size(modules, monkeypatch):
+    module = load_patch(_MEGAMOE_API)
+    # Removed description fields do not affect actual scale allocation or INT8 pre-dispatch.
+    assert "scale_dtype" not in module.MegaMoEFormat._fields
+    assert "dispatch_group_size" not in module.MegaMoEFormat._fields
+    seen = []
+
+    def dispatch(*args, **kwargs):
+        seen.append(kwargs)
+
+    required = (
+        *_MEGAMOE_COMMON_APIS,
+        *_MEGAMOE_MODE_APIS["int8xint8"],
+    )
+    api = SimpleNamespace(**{name: lambda: None for name in required})
+    api.mega_moe_pre_dispatch = dispatch
+    monkeypatch.setattr(
+        module, "importlib", SimpleNamespace(import_module=lambda _: api)
+    )
+    view = module.mega_moe_api("int8xint8")
+    assert view.int8_int8_mega_moe is api.int8_int8_mega_moe
+    view.mega_moe_pre_dispatch()
+    view.mega_moe_pre_dispatch(group_size=7)
+    assert seen == [{"group_size": 0}, {"group_size": 7}]
+    # MXFP4 modes keep the raw module so the shared forward stays untouched.
+    mxfp4 = SimpleNamespace(
+        **{
+            name: lambda: None
+            for name in (*_MEGAMOE_COMMON_APIS, *_MEGAMOE_MODE_APIS["fp8xfp4"])
+        }
+    )
+    monkeypatch.setattr(
+        module, "importlib", SimpleNamespace(import_module=lambda _: mxfp4)
+    )
+    assert module.mega_moe_api("fp8xfp4") is mxfp4
+
+
 @pytest.mark.parametrize("tokens", [0, 3])
 @pytest.mark.parametrize("with_shared", [False, True])
 @pytest.mark.parametrize(
@@ -882,14 +1071,24 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         (True, False, [], False),
     ],
 )
+@pytest.mark.parametrize("mode", ["fp8xfp4", "fp8xfp8", "int8xint8"])
 def test_expert_processes_weights_after_loading(
-    meta, pre_processed, expected_calls, expected_transformed
+    meta, pre_processed, expected_calls, expected_transformed, mode
 ):
+    local = definition(_MEGAMOE_IMPL, _MEGAMOE_CLASS)
+    assert (
+        sum(
+            isinstance(node, ast.FunctionDef)
+            and node.name == "process_weights_after_loading"
+            for node in local.body
+        )
+        == 1
+    )
     calls = []
     api = object()
 
     def get_api(mma_type):
-        assert mma_type == "fp8xfp4"
+        assert mma_type == mode
         return api
 
     def transform_weights(actual_api):
@@ -906,7 +1105,7 @@ def test_expert_processes_weights_after_loading(
     )
     expert = SimpleNamespace(
         w13_weight=SimpleNamespace(is_meta=meta),
-        mma_type="fp8xfp4",
+        mma_type=mode,
         mma_format=SimpleNamespace(transform="transform"),
         _transform_weights=transform_weights,
         _transformed=False,
