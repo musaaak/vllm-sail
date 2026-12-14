@@ -26,6 +26,64 @@ def _run(argv: list[str], *, env: dict[str, str] | None = None) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_step5_uniform_bounded_forces_two_host_rejections(tmp_path):
+    compiler = _tool("c++")
+    header = ROOT / "csrc/plugin/step5/step5_uniform_bounded.h"
+    assert header.is_file()
+    source, binary = tmp_path / "bounded.cpp", tmp_path / "bounded"
+    source.write_text(
+        r"""#include "step5_uniform_bounded.h"
+#include <cassert>
+#include <vector>
+struct Forced {
+  mutable std::vector<uint64_t> calls;
+  uint32_t operator()(uint64_t sequence) const {
+    calls.push_back(sequence);
+    return calls.size() == 1 ? 0u : UINT32_MAX;
+  }
+};
+int main() {
+  uint32_t cases = 0;
+  for (uint32_t n = 345; n <= 352; ++n)
+    for (uint32_t token : {0u, (1u << 28) - 1})
+      for (uint32_t slot : {0u, 7u}) {
+        uint32_t threshold = (0u - n) % n;
+        for (uint32_t value : {0u, threshold - 1, threshold, UINT32_MAX}) {
+          Forced draw;
+          auto result = step5_uniform_router::bounded(value, n, token, slot, draw);
+          if (value < (1ull << 32) % n) {
+            assert(draw.calls.size() == 2);
+            assert(draw.calls[0] == ((1ull << 63) | (1ull << 32) | (8ull * token + slot)));
+            assert(draw.calls[1] == ((1ull << 63) | (2ull << 32) | (8ull * token + slot)));
+            assert(result == UINT32_MAX % n);
+          } else {
+            assert(draw.calls.empty());
+            assert(result == value % n);
+          }
+          ++cases;
+        }
+      }
+  assert(cases == 128);
+}
+"""
+    )
+    _run(
+        [
+            compiler,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(header.parent),
+            str(source),
+            "-o",
+            str(binary),
+        ]
+    )
+    _run([str(binary)])
+
+
 def _write_native_sdk_stubs(sdk: Path) -> None:
     """Headers ppu_compat.h takes directly on the HG toolchain."""
     sdk.mkdir(exist_ok=True)
@@ -1063,3 +1121,40 @@ int main() {
     executable = tmp_path / "bf16_load"
     _run([compiler, "-std=c++20", str(unit), "-o", str(executable)])
     _run([str(executable)])
+
+
+def test_selector_sm80_policy_preserves_other_devices_and_fallbacks(tmp_path):
+    """Production selects verified SM80 ranges, preserving explicit threads/raw thresholds."""
+    unit = tmp_path / "selector_policy.cpp"
+    unit.write_text(
+        r"""
+#include "step5_dsa_selector_v2_policy.h"
+using namespace step5_selector;
+static_assert(sm80_eligible(8, 0, 8192, 512, false));
+static_assert(!sm80_eligible(8, 9, 8192, 512, false));
+static_assert(!sm80_eligible(9, 0, 8192, 512, false));
+static_assert(!sm80_eligible(8, 0, 8192, 512, true));
+static_assert(!sm80_eligible(8, 0, 32768, 512, false));
+static_assert(!sm80_eligible(8, 0, 512, 8, false));
+static_assert(!sm80_eligible(8, 0, 8192, 511, false));
+static_assert(!sm80_eligible(8, 0, 8192, 1025, false));
+static_assert(!sm80_use256(191, 8192, 0, true));
+static_assert(sm80_use256(192, 8192, 0, true));
+static_assert(!sm80_use256(999, 8192, 0, false));
+static_assert(sm80_use256(1000, 8192, 0, false));
+static_assert(!sm80_use256(384, 16384, 0, true));
+static_assert(!sm80_use256(4096, 8192, 1024, true));
+static_assert(sm80_use256(1, 8192, 256, true));
+""",
+        encoding="utf-8",
+    )
+    _run(
+        [
+            _tool("c++"),
+            "-std=c++20",
+            "-fsyntax-only",
+            "-I",
+            str(ROOT / "csrc/plugin/step5"),
+            str(unit),
+        ]
+    )

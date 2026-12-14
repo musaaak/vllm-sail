@@ -26,6 +26,48 @@ class MegaMoEFormat(NamedTuple):
         return self.weight_dtype == "int8"
 
 
+def is_int8_w8a8_scheme(scheme) -> bool:
+    """Require static symmetric channel weights and dynamic symmetric token inputs."""
+    if not scheme:
+        return False
+    weight, activation = scheme.get("weights"), scheme.get("input_activations")
+    if weight is None or activation is None:
+        return False
+
+    def field(args, name):
+        return args.get(name) if isinstance(args, dict) else getattr(args, name, None)
+
+    return (
+        field(weight, "type") == field(activation, "type") == "int"
+        and field(weight, "num_bits") == field(activation, "num_bits") == 8
+        and field(weight, "symmetric") is True
+        and field(activation, "symmetric") is True
+        and field(weight, "dynamic") is False
+        and field(activation, "dynamic") is True
+        and field(weight, "strategy") == "channel"
+        and field(activation, "strategy") == "token"
+        and all(
+            field(spec, "block_structure") is None and field(spec, "group_size") is None
+            for spec in (weight, activation)
+        )
+    )
+
+
+def step5_uses_int8_w8a8(vllm_config) -> bool:
+    """Identify Step5 W8A8 for the early gate; each expert validates its own scheme."""
+    hf = vllm_config.model_config.hf_text_config
+    if getattr(hf, "model_type", None) != "step5":
+        return False
+    quant = getattr(vllm_config, "quant_config", None)
+    if (
+        quant is None
+        or quant.get_name() != "compressed-tensors"
+        or quant.quant_format != "int-quantized"
+    ):
+        return False
+    return any(is_int8_w8a8_scheme(s) for s in quant.target_scheme_map.values())
+
+
 MEGA_MOE_FORMATS = {
     "fp8xfp8": MegaMoEFormat(
         "fp8_fp8_mega_moe",
@@ -264,7 +306,11 @@ def check_mega_moe_supported(
     fmt = MEGA_MOE_FORMATS[mma_type]
     device_id = device.index or 0
     if fmt.is_int8:
-        capability = current_platform.get_device_capability(device_id=device_id)
+        capability = (
+            current_platform.get_device_capability(device_id=device_id)
+            if current_platform.is_ppu() and is_deep_gemm_supported()
+            else None
+        )
         current = None if capability is None else (capability.major, capability.minor)
         supported = current == fmt.device_capability
     else:

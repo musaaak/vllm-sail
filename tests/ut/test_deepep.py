@@ -103,16 +103,22 @@ def test_complete_factory_body_diff_is_limited_to_ppu_dispatch(upstream_source_r
             flags=re.DOTALL,
         )
     )
-    assert len(regions) == 2
+    assert len(regions) == 5
     original_dispatch = (
         "        use_fp8_dispatch = (\n"
         "            quant_config.quant_dtype == current_platform.fp8_dtype()\n"
         "            and quant_config.block_shape == DEEPEP_QUANT_BLOCK_SHAPE\n"
         "        )\n"
     )
-    for region, replacement in reversed(
-        list(zip(regions, [original_dispatch, ""], strict=False))
-    ):
+    # The chunked LL capacity falls back to upstream's per-rank token count.
+    replacements = [
+        "",
+        "            max_num_tokens_per_dp_rank=moe.max_num_tokens,\n",
+        original_dispatch,
+        "            max_tokens_per_rank=moe.max_num_tokens,\n",
+        "",
+    ]
+    for region, replacement in reversed(list(zip(regions, replacements, strict=True))):
         source = source[: region.start()] + replacement + source[region.end() :]
     local = ast.parse(source).body[0]
     upstream = definition(

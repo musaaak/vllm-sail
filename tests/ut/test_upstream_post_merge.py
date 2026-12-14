@@ -159,6 +159,14 @@ def _record_probe(cursor, sha, *, pin=VERIFIED_PIN, status="pass", **options):
     )
 
 
+@pytest.fixture(autouse=True)
+def isolated_source_environment():
+    """Keep synthetic repository checks isolated from outer source-gate paths."""
+    with pytest.MonkeyPatch.context() as isolated:
+        isolated.delenv("VLLM_SOURCE_ROOT", raising=False)
+        yield
+
+
 @pytest.fixture
 def compat_mod(monkeypatch: pytest.MonkeyPatch, caplog):
     if "vllm" not in sys.modules:
@@ -7000,8 +7008,9 @@ def _make_sail_build_root(tmp_path, pin):
         p = sail_stub / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
-    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
+    (sail_stub / "tests/ppu/policy").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen/Qwen3.8-27B.yaml").write_text(
         "schema_version: ppu-serving/v1\n", encoding="utf-8"
     )
     shutil.copy2(
@@ -7630,8 +7639,9 @@ def test_ppu_bisect_probe_in_container(
         tmp_path / "staged-sail"
     )  # no .git: use runner-verified SHA
     ci = sail / "scripts/ci"
-    (sail / "tests/ppu/recipes").mkdir(parents=True)
-    (sail / "tests/ppu/recipes/probe.yaml").write_text("schema: 1\n")
+    (sail / "tests/ppu/policy").mkdir(parents=True)
+    (sail / "recipes/models").mkdir(parents=True)
+    (sail / "recipes/models/probe.yaml").write_text("schema: 1\n")
     shutil.copy2(REPO_ROOT / "scripts/ci/ppu_recipe.py", ci)
     shutil.copy2(REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py", ci)
     donor = tmp_path / "donor"
@@ -7644,6 +7654,11 @@ def test_ppu_bisect_probe_in_container(
     shim.mkdir()
     # Refuse online/container tools. Stand in only for pip/venv and the GPU
     # workload; run the actual checkout, manifest, process groups and finalizer.
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "envsetup.sh").write_text(
+        ': > "$SDK_SETUP_CALLED"\nexport TEST_SDK_READY=1\n'
+    )
     for tool in ("docker", "curl", "rustup"):
         exe = shim / tool
         _write_executable(exe, '#!/bin/sh\ntouch "$FORBIDDEN"\nexit 90\n')
@@ -7652,8 +7667,16 @@ def test_ppu_bisect_probe_in_container(
         """#!/bin/bash
 set -eu
 case "$1 $2" in
+  "$SAIL_ROOT/scripts/ci/ppu_image_stack.py capture")
+    test "$3:$4" = "--sdk:$PPU_SDK"
+    test "$5:$6" = "--output:$BUILD_WORK/image-stack.json"
+    test "$7:$8" = "--constraints:$PIP_CONSTRAINT"
+    printf '{}\\n' > "$BUILD_WORK/image-stack.json"
+    : > "$PIP_CONSTRAINT" ;;
   '-m venv') mkdir -p "$VIRTUAL_ENV/bin" ;;
   '-m pip')
+    test "$TEST_SDK_READY" = 1
+    test -f "$PIP_CONSTRAINT"
     test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
     test "$PWD" = "$BUILD_WORK/src"
     if [[ "$3" == wheel ]]; then
@@ -7674,7 +7697,7 @@ test "$EXPECTED_VLLM_COMMIT" = "$VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"
 test "$EXPECTED_SAIL_COMMIT" = "$PPU_CI_SOURCE_SHA"
 test "$REQUIRE_PR_ARTIFACT:$PPU_CI_DEVICE_COUNT:$PPU_CI_RECIPE_HARDWARE" = false:1:zhenwu_m890
 test "$MODEL_ID:$TIER" = Qwen/Qwen3.8-27B:fast_sanity
-test "$RECIPE_PATH" = tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+test "$RECIPE_PATH" = recipes/models/Qwen/Qwen3.8-27B.yaml
 test "$POLICY_PATH" = tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml
 test "$CUDA_VISIBLE_DEVICES:$NVIDIA_VISIBLE_DEVICES" = 3:void
 test "$HF_HOME:$DG_JIT_CACHE_DIR:$DG_CACHE_DIR" = hf:dg:dg
@@ -7691,6 +7714,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
         "BUILT": str(built),
         "SAIL": str(sail),
         "MANIFEST_COPY": str(tmp_path / "manifest"),
+        "SDK_SETUP_CALLED": str(tmp_path / "sdk-setup-called"),
         "PATH": f"{shim}:{os.environ['PATH']}",
         "FORBIDDEN": str(tmp_path / "forbidden-tool"),
         "PPU_CI_SOURCE_SHA": _sha(42),
@@ -7704,13 +7728,29 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
     interrupted = "timeout" in case or "sigterm" in case
     real_popen, real_killpg = subprocess.Popen, os.killpg
     killed = []
+    process_output = []
 
     def popen(args, *a, **kw):
+        build = args[0] == "bash" and args[1] == "-ceu"
+        if build:
+            assert "/usr/local/PPU_SDK/envsetup.sh" in args[2]
+            args = [
+                *args[:2],
+                args[2].replace("/usr/local/PPU_SDK", str(sdk)),
+                *args[3:],
+            ]
         proc = real_popen(args, *a, **kw)
         if args[0] != "bash":
             return proc
         assert kw["start_new_session"] is True
-        build = args[1] == "-ceu"
+        communicate = proc.communicate
+
+        def capture_output(*args, **kwargs):
+            output = communicate(*args, **kwargs)
+            process_output.append(output)
+            return output
+
+        proc.communicate = capture_output
         if interrupted and build == case.startswith("build-"):
             # Do not race a wall clock: first wait until a TERM-resistant group
             # member is alive, then trigger the real timeout/cancellation path.
@@ -7718,7 +7758,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
 
             def interrupt(*args, **kwargs):
                 proc.communicate = original
-                assert proc.stdout.readline() == "ready\n"
+                assert proc.stdout.readline() == "ready\n", original(timeout=5)
                 if case.endswith("sigterm"):
                     signal.raise_signal(signal.SIGTERM)
                 return original(timeout=0)
@@ -7749,7 +7789,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
             **args, in_container=True, terminate_grace_sec=0.1
         )
         == rc
-    )
+    ), process_output
     assert _read_json(output) == {
         "status": status,
         "stage": stage,
@@ -7767,6 +7807,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
         assert [sig for _, sig in killed] == [signal.SIGTERM, signal.SIGKILL]
         assert killed[0][0] == killed[1][0]
     assert list(work.iterdir()) == [work / "build-cache"]
+    assert (tmp_path / "sdk-setup-called").is_file()
     assert not (tmp_path / "forbidden-tool").exists()
 
 

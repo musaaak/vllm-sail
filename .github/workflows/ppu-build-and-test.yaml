@@ -185,6 +185,7 @@ jobs:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
         run: |
           ci_dir="${SOURCE_DIR}/scripts/ci"
+          # Formal /ci also checks release branches with the legacy recipe layout.
           # Inspect the selector's dispatch branch without executing candidate code.
           if [[ -f "$ci_dir/ppu_e2e_recipe_sanity.sh" &&
                 -f "$ci_dir/ppu_recipe.py" &&
@@ -192,7 +193,7 @@ jobs:
                 -f "$ci_dir/ppu_recipe_retention.py" &&
                 -f "$ci_dir/ppu_runtime_container.sh" &&
                 -f "$ci_dir/ppu_e2e_select.py" &&
-                -d "${SOURCE_DIR}/tests/ppu/recipes" &&
+                ( -d "${SOURCE_DIR}/recipes/models" || -d "${SOURCE_DIR}/tests/ppu/recipes" ) &&
                 -d "${SOURCE_DIR}/tests/ppu/policy/models" ]] &&
              grep -Eq '^[[:space:]]*recipe-sanity\)' "$ci_dir/ppu_runtime_container.sh" &&
              grep -Eq "^[[:space:]]*(if|elif)[[:space:]]+.*argv\\[0\\][[:space:]]*==[[:space:]]*['\"]--recipes['\"][[:space:]]*:" \

@@ -119,6 +119,56 @@ def checkouts(job):
     ]
 
 
+@pytest.mark.parametrize("recipe_root", ["recipes/models", "tests/ppu/recipes"])
+def test_fast_sanity_preflight_resolves_both_recipe_layouts(tmp_path, recipe_root):
+    runtime = workflow("ppu-build-and-test.yaml")["jobs"]["runtime-image"]
+    steps = {step.get("id"): step for step in runtime["steps"]}
+    candidate = tmp_path / "candidate"
+    ci_dir = candidate / "scripts/ci"
+    shutil.copytree(ROOT / "scripts/ci", ci_dir)
+    candidate_selector = ci_dir / "ppu_e2e_select.py"
+    candidate_selector.write_text(
+        'raise SystemExit("candidate selector executed")\n'
+        + candidate_selector.read_text()
+    )
+
+    model_path = "Qwen/Qwen3.8-27B.yaml"
+    recipe_path = f"{recipe_root}/{model_path}"
+    recipe = candidate / recipe_path
+    recipe.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "recipes/models" / model_path, recipe)
+    policy_path = "tests/ppu/policy/models/qwen3.8-27b.yaml"
+    policy = candidate / policy_path
+    policy.parent.mkdir(parents=True)
+    policy.write_text(
+        (ROOT / policy_path)
+        .read_text()
+        .replace(f"recipes/models/{model_path}", recipe_path)
+    )
+
+    output = tmp_path / "github-output"
+    env = {
+        **os.environ,
+        "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]),
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
+        "SOURCE_DIR": str(candidate),
+        "TRUSTED_DIR": str(ROOT),
+        "RUN_ALL_TESTS": "false",
+        "CHANGED_FILES_JSON": json.dumps([recipe_path]),
+    }
+    subprocess.run(["bash", "-e", "-c", steps["recipe"]["run"]], env=env, check=True)
+    assert output.read_text() == "supported=true\n"
+    subprocess.run(
+        ["bash", "-e", "-c", steps["recipe_matrix"]["run"]], env=env, check=True
+    )
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert values["allow_empty"] == "true"
+    entries = json.loads(values["recipe_matrix"])["include"]
+    assert [entry["key"] for entry in entries] == ["qwen3.8-27b"]
+    assert entries[0]["recipe_path"] == recipe_path
+
+
 def _assert_cluster_runner_container(job):
     assert job["runs-on"] == "sail-cluster"
     assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
@@ -637,7 +687,7 @@ def test_recipe_validate_changed_model_paths_allows_different_owner(tmp_path):
     git("config", "user.email", "test@example.com")
     git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "base")
     base_sha = git("rev-parse", "HEAD")
-    recipe_path = "tests/ppu/recipes/demo.yaml"
+    recipe_path = "recipes/models/demo.yaml"
     (repo / recipe_path).parent.mkdir(parents=True)
     (repo / recipe_path).write_text("name: demo\n")
     git("add", recipe_path)
@@ -651,7 +701,7 @@ def test_recipe_validate_changed_model_paths_allows_different_owner(tmp_path):
             "--name-only",
             f"{base_sha}...HEAD",
             "--",
-            "tests/ppu/recipes",
+            "recipes/models",
             "tests/ppu/policy",
             "tests/e2e/models",
         ],
@@ -1924,7 +1974,7 @@ def test_runtime_preflight_detects_the_upstream_reuse_entry_script(
         "scripts/ci/ppu_recipe_runner.py",
         "scripts/ci/ppu_recipe_retention.py",
         "scripts/ci/ppu_e2e_select.py",
-        "tests/ppu/recipes",
+        "recipes/models",
         "tests/ppu/policy/models",
         "selector dispatch",
         "runtime dispatch",
@@ -1933,7 +1983,7 @@ def test_runtime_preflight_detects_the_upstream_reuse_entry_script(
 def test_recipe_capability_probes_candidate_checkout(build_jobs, tmp_path, missing):
     step = find_step(build_jobs["runtime-image"]["steps"], id="recipe")
     assert step["env"] == {"SOURCE_DIR": "${{ steps.workspace.outputs.source }}"}
-    for directory in ("scripts/ci", "tests/ppu/recipes", "tests/ppu/policy/models"):
+    for directory in ("scripts/ci", "recipes/models", "tests/ppu/policy/models"):
         if directory != missing:
             (tmp_path / directory).mkdir(parents=True)
     for script in (
@@ -4531,7 +4581,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
         "configs/copied-model.yml",
         "copied-model.yaml",
         ".github/workflows/recipe-validate.yaml",
-        "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+        "recipes/models/Qwen/Qwen3.8-27B.yaml",
         "tests/e2e/models/test_dummy.py",
         "scripts/ci/ppu_recipe.py",
     ):
@@ -4572,6 +4622,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     ):
         shutil.copy2(ROOT / path, repo / path)
     shutil.copytree(ROOT / "tests/ppu", repo / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", repo / "recipes")
     shutil.copy2(ROOT / "scripts/ci/ppu_recipe.py", repo / "scripts/ci/ppu_recipe.py")
     shutil.copy2(
         ROOT / "scripts/ci/ppu_e2e_select.py", repo / "scripts/ci/ppu_e2e_select.py"
@@ -4646,7 +4697,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
 
     # Counterexample: stray ppu-serving/v1 YAML copied under configs/ fails the workflow step.
     shutil.copy2(
-        repo / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+        repo / "recipes/models/Qwen/Qwen3.8-27B.yaml",
         repo / "configs/copied-model.yaml",
     )
     subprocess.run(["git", "add", "configs/copied-model.yaml"], cwd=repo, check=True)
@@ -4670,7 +4721,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     )
     assert stray_res.returncode != 0
     assert (
-        "stray 'ppu-serving/v1' recipe file(s) outside tests/ppu/recipes/*.yaml: "
+        "stray 'ppu-serving/v1' recipe file(s) outside recipes/models/*.yaml: "
         "configs/copied-model.yaml"
     ) in (stray_res.stdout + stray_res.stderr)
 
@@ -4950,7 +5001,7 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
         env={
             **env,
             "RUN_ALL_TESTS": "true",
-            "CHANGED_FILES_JSON": '["tests/ppu/recipes/moonshotai/Kimi-K3.1-Pro.yaml"]',
+            "CHANGED_FILES_JSON": '["recipes/models/moonshotai/Kimi-K3.1-Pro.yaml"]',
             "MOCK_MATRIX": 'recipe_matrix={"include":[]}\n',
         },
     )
@@ -5987,24 +6038,24 @@ def test_e2e_select_repo_root_rejects_symlinks_and_escapes(tmp_path):
     outside.write_text("schema_version: ppu-serving/v1\n", encoding="utf-8")
     fake_repo = tmp_path / "repo"
     (fake_repo / "tests/ppu/policy/models").mkdir(parents=True)
-    (fake_repo / "tests/ppu/recipes").mkdir(parents=True)
+    (fake_repo / "recipes/models").mkdir(parents=True)
     pol = fake_repo / "tests/ppu/policy/models/demo.yaml"
     pol.write_text(
         "schema_version: ppu-test-policy/v1\n"
         "model_id: Qwen/Qwen3-0.6B\n"
         "hardware: zhenwu_m890\n"
-        "recipe: tests/ppu/recipes/escape.yaml\n"
+        "recipe: recipes/models/escape.yaml\n"
         "tiers:\n  fast_sanity:\n    pr_default: true\n",
         encoding="utf-8",
     )
-    (fake_repo / "tests/ppu/recipes/escape.yaml").symlink_to(outside)
+    (fake_repo / "recipes/models/escape.yaml").symlink_to(outside)
 
     with pytest.raises(ValueError, match="symlink not allowed"):
         select.build_recipe_matrix(
             "", tier="fast_sanity", pr_default=True, repo_root=fake_repo
         )
 
-    (fake_repo / "tests/ppu/recipes/escape.yaml").unlink()
+    (fake_repo / "recipes/models/escape.yaml").unlink()
     pol.write_text(
         "schema_version: ppu-test-policy/v1\n"
         "model_id: Qwen/Qwen3-0.6B\n"

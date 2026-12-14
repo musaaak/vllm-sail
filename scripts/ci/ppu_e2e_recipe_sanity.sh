@@ -136,7 +136,9 @@ def source_record(relative):
 
 
 try:
-    recipes = root / "tests/ppu/recipes"
+    # The trusted entrypoint may run against a release checkout.
+    recipes = root / ("tests/ppu/recipes" if recipe.startswith("tests/ppu/recipes/") else "recipes/models")
+    (root / recipe).resolve(strict=True).relative_to(recipes)
     if not recipes.is_dir() or recipes.is_symlink():
         raise ValueError("invalid recipes tree")
     tree_digest = hashlib.sha256()

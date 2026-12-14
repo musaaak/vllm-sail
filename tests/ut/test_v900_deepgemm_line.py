@@ -186,6 +186,53 @@ def test_missing_package_symbols_stay_unavailable() -> None:
     assert namespace["_bf16_grouped_masked_impl"] is None
 
 
+@pytest.mark.parametrize(
+    ("operand", "attribute", "value", "expected"),
+    [
+        ("x", "is_cuda", True, True),
+        ("x", "is_cuda", False, False),
+        ("weight", "is_cuda", False, False),
+        ("x", "device", "cuda:1", False),
+        ("x", "dim", lambda: 0, False),
+        ("x", "shape", (4, 32), False),
+        ("x", "dtype", "fp32", False),
+        ("weight", "dtype", "fp32", False),
+        ("weight", "shape", (0, 16), False),
+        ("x", "is_contiguous", lambda: False, False),
+    ],
+)
+def test_v900_bf16_dense_preserves_device_and_shape_contract(
+    operand, attribute, value, expected
+):
+    x = types.SimpleNamespace(
+        dtype="bf16",
+        is_cuda=True,
+        device="cuda:0",
+        dim=lambda: 2,
+        shape=(4, 16),
+        is_contiguous=lambda: True,
+    )
+    weight = types.SimpleNamespace(
+        dtype="bf16",
+        is_cuda=True,
+        device="cuda:0",
+        dim=lambda: 2,
+        shape=(65, 16),
+        is_contiguous=lambda: True,
+    )
+    setattr(x if operand == "x" else weight, attribute, value)
+    gate = function(
+        DEEP_GEMM,
+        "should_use_deepgemm_for_bf16_linear",
+        {
+            "torch": types.SimpleNamespace(bfloat16="bf16"),
+            "_IS_PPU_17": True,
+            "_BF16_DENSE_V900_AVAILABLE": True,
+        },
+    )
+    assert gate(x, weight, bias=object()) is expected
+
+
 # ---------------------------------------------------------------------------
 # Unified _supports_bias(): every DeepGEMM expert rejects bias on unified V900
 # ---------------------------------------------------------------------------

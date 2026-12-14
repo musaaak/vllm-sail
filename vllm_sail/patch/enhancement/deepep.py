@@ -95,8 +95,17 @@ def _maybe_make_prepare_finalize_body(
                 physical_to_global,
                 local_expert_global_ids,
             ) = routing_tables
+        # PPU MODIFICATION: begin
+        from vllm_sail.model_executor.layers.fused_moe.deepep_ll_chunking import (
+            deepep_ll_max_tokens_per_rank,
+        )
+
+        ll_max_tokens_per_rank = deepep_ll_max_tokens_per_rank(moe.max_num_tokens)
+        # PPU MODIFICATION: end
         all_to_all_args = dict(
-            max_num_tokens_per_dp_rank=moe.max_num_tokens,
+            # PPU MODIFICATION: begin
+            max_num_tokens_per_dp_rank=ll_max_tokens_per_rank,
+            # PPU MODIFICATION: end
             token_hidden_size=moe.hidden_dim,
             num_ep_ranks=all2all_manager.world_size,
             num_global_experts=moe.num_experts,
@@ -135,7 +144,9 @@ def _maybe_make_prepare_finalize_body(
 
         prepare_finalize = DeepEPLLPrepareAndFinalize(
             handle,
-            max_tokens_per_rank=moe.max_num_tokens,
+            # PPU MODIFICATION: begin
+            max_tokens_per_rank=ll_max_tokens_per_rank,
+            # PPU MODIFICATION: end
             num_dispatchers=all2all_manager.world_size,
             use_fp8_dispatch=use_fp8_dispatch,
             # PPU MODIFICATION: begin

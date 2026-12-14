@@ -170,6 +170,11 @@ def _require(name: str, op: str) -> None:
         )
 
 
+def step5_uniform_random(ids, weights, generator, padding=None) -> None:
+    _require("_C", "step5_uniform_random")
+    torch.ops._ppu_C.step5_uniform_random(ids, weights, generator, padding)
+
+
 def ep_scatter_2_cuda(
     recv_x: torch.Tensor,
     recv_x_scale: torch.Tensor | None,
@@ -226,7 +231,7 @@ def step5_dsa_native_prefill(
     )
     if reason is not None:
         raise ValueError("native prefill unsupported: " + reason)
-    op = dsa_native.compiled_op("prefill")
+    op = dsa_native.compiled_op(dsa_native.prefill_op_kind(query.device))
     if op is None:
         raise RuntimeError("native prefill precompiled op is unavailable")
     op(
@@ -265,7 +270,7 @@ def step5_dsa_native_decode(
     )
     if reason is not None:
         raise ValueError("native decode unsupported: " + reason)
-    op = dsa_native.compiled_op("decode")
+    op = dsa_native.compiled_op(dsa_native.decode_op_kind(query.device))
     if op is None:
         raise RuntimeError("native decode precompiled op is unavailable")
     op(
@@ -292,6 +297,13 @@ def step5_dsa_native_op(kind: str):
     return op
 
 
+def step5_dsa_fp8_prefill_op():
+    """Return the optional compiled FP8 prefill op."""
+    if _ext_loaded("_C"):
+        return getattr(torch.ops._ppu_C, "step5_dsa_fp8_prefill", None)
+    return None
+
+
 def step5_dsa_selector_v2(
     scores,
     positions,
@@ -304,6 +316,7 @@ def step5_dsa_selector_v2(
     topk,
     packed,
     threads,
+    sorted=None,
 ) -> None:
     """Step5 selector v2 raw candidate selection (prebuilt op)."""
     _require("_C", "step5_dsa_selector_v2")
@@ -319,6 +332,7 @@ def step5_dsa_selector_v2(
         topk,
         packed,
         threads,
+        sorted,
     )
 
 

@@ -48,6 +48,7 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT` | `0` | `0`, `1` | `VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT` | Enable the optimized token-group quantization path. |
 | `VLLM_SAIL_USE_TRITON_INT8_QUANT` | `1` | `0`, `1` | `VLLM_PPU_USE_TRITON_INT8_QUANT` | Use Triton dynamic per-token INT8 activation quantization. |
 | `VLLM_DEEPEPLL_RECV_HOOK` | `1` | `0`, `1` | — | Use DeepEP low-latency deferred receive hook; `0` selects the event-based fallback (shared upstream name). |
+| `VLLM_SAIL_DEEPEP_LL_MAX_TOKENS` | `0` | integer | `VLLM_PPU_DEEPEP_LL_MAX_TOKENS` | Per-rank DeepEP low-latency token capacity; `0` sizes the RDMA buffer and batched expert workspaces by `max_num_batched_tokens`, a positive value caps both and splits larger MoE batches into collective chunks. |
 
 ## DeepSeek V4.1
 
@@ -79,10 +80,24 @@ python tools/render_env_docs.py --check
 
 | Variable | Default | Values | Aliases | Description |
 | --- | --- | --- | --- | --- |
-| `VLLM_SAIL_STEP5_DSA_SCORES` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_SCORES` | Opt into the resident-block Triton indexer scoring kernel on Zhenwu M890 (capability 8.9). The v0.34 spelling `v1` also enables resident scoring. |
+| `VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV` | `1` | `0`, `1` | `VLLM_PPU_STEP5_QKNORM_ROPE_CACHEKV` | Fuse QK norm, RoPE and KV cache writes on supported Step-5 inputs. |
+| `VLLM_SAIL_STEP5_FUSED_ROUTER` | `1` | `0`, `1` | `VLLM_PPU_STEP5_FUSED_ROUTER` | Fuse the router reduction and TopK on supported M890 MegaMoE inputs. |
+| `VLLM_SAIL_STEP5_FUSED_SWA_DECODE` | `1` | `0`, `1` | `VLLM_PPU_STEP5_FUSED_SWA_DECODE` | Run the upstream Triton gated SWA decode kernel on M890 instead of FlashAttention plus a separate gate. |
+| `VLLM_SAIL_STEP5_INDEXER_PER_TOKEN` | `1` | `0`, `1` | `VLLM_PPU_STEP5_INDEXER_PER_TOKEN` | Use per-token norm and RoPE for supported large M890 indexer batches. |
+| `VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP` | `1` | `0`, `1` | `VLLM_PPU_STEP5_MEGA_MOE_OVERLAP` | Overlap shared and routed experts for eligible sequence-parallel batches. |
+| `VLLM_SAIL_STEP5_TP_DENSE_FFN` | `0` | `0`, `1` | `VLLM_PPU_STEP5_TP_DENSE_FFN` | Build sequence-parallel Step5 dense FFN weights for the tensor-parallel layout instead of replicating them on every rank. |
+| `VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS` | `0` | `0`, `32` | `VLLM_PPU_STEP5_STATIC_REDUNDANT_EXPERTS` | Number of statically replicated Step5 routed experts (`32` requires the 352-expert MXFP4 model on TP4/DP16 with EP and no EPLB); `0` keeps dynamic routing. |
+| `VLLM_SAIL_MEGA_MOE_ULTRA_EP` | `0` | `0`, `1` | `VLLM_PPU_MEGA_MOE_ULTRA_EP` | Enable optional UltraEP expert replicas for eligible MXFP4 prefill. |
+| `VLLM_SAIL_STEP5_DSA_PREFILL_FP8` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_PREFILL_FP8`, `VLLM_STEP5_DSA_PREFILL_FP8` | Enable FP8 sparse attention and its KV preparation on supported native prefill inputs. |
+| `VLLM_SAIL_MEGA_MOE_ULTRA_EP_MIN_TOKENS` | `256` | integer | `VLLM_PPU_MEGA_MOE_ULTRA_EP_MIN_TOKENS` | Minimum local tokens for UltraEP; it must exceed the largest local capture size when CUDA graphs are enabled. |
+| `VLLM_SAIL_MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS` | `2` | integer | `VLLM_PPU_MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS` | Number of UltraEP replica experts per EP rank. |
+| `VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE` | `0` | integer | `VLLM_PPU_STEP5_DSA_PREFILL_QUERY_TILE` | Native BF16 prefill query tile: 0 selects automatically; 1, 2, 4 or 8 override it. |
+| `VLLM_SAIL_STEP5_DSA_SCORES` | `v0` | `v0`, `v1`, `v2`, `v3` | `VLLM_PPU_STEP5_DSA_SCORES` | Select the Step-5 M890 prefill indexer scorer: upstream (`v0`), resident (`v1`), compact (`v2`), or forced chunks with grouped H4 (`v3`). Legacy values `0` (`v0`) and `1` (`v1`) remain supported. |
+| `VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES` | `1073741824` (`1 << 30`) | integer | `VLLM_PPU_STEP5_DSA_SCORE_MAX_BYTES` | Budget for the consolidated Step-5 prefill score output; `0` keeps the chunked plan. Only scores are bounded, not total temporary memory. |
 | `VLLM_SAIL_STEP5_DSA_SCORE_DECODE` | `v0` | `v0`, `v1`, `v2` | `VLLM_PPU_STEP5_DSA_SCORE_DECODE` | Select the Step-5 M890 direct decode scorer: baseline (`v0`), resident (`v1`), or guarded MTP (`v2`). |
-| `VLLM_SAIL_STEP5_JOINT_PREPARE` | `0` | `0`, `1` | `VLLM_PPU_STEP5_JOINT_PREPARE` | Use the tuned joint-prepare launch for Step-5 TP4 MTP on M890. |
+| `VLLM_SAIL_STEP5_JOINT_PREPARE` | `1` | `0`, `1` | `VLLM_PPU_STEP5_JOINT_PREPARE` | Use the tuned joint-prepare launch for Step-5 TP4 MTP on M890. |
 | `VLLM_SAIL_STEP5_DSA_SELECTOR_PPU` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_SELECTOR_PPU` | Opt into the native HGGC FP32 radix region selector (`0 < topk <= 1024`). |
+| `VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT` | `1` | `0`, `1` | `VLLM_PPU_STEP5_DSA_SELECTOR_FUSED_SORT` | With the native DSA selector, emit the stable ascending region selection from the fused epilogue on decode-shaped rows. |
 | `VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND` | `flashinfer` | `flashinfer`, `native` | `VLLM_PPU_STEP5_DSA_PREFILL_BACKEND` | Select the Step-5 prefill/decode attention backend (`native` opts into the plugin's HGGC BF16 paged path). |
 | `VLLM_SAIL_STEP5_DSA_PREFILL_PPU` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_PREFILL_PPU` | Boolean selector for `native` (`1`) vs `flashinfer` (`0`) when `VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND` is unset. |
 | `VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_PREFILL_BATCH_ATTENTION` | Enable chunked selection with batched attention at finish on the `native` Step-5 prefill route. |
@@ -106,4 +121,5 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_NVTX_PROFILE` | `0` | `0`, `1` | `VLLM_PPU_NVTX_PROFILE`, `SAIL_NVTX_PROFILE` | Enable optional NVTX instrumentation. |
 | `VLLM_SAIL_NVTX_DUMP_DICT` | `0` | `0`, `1` | `VLLM_PPU_NVTX_DUMP_DICT` | Expand Step-5 forward dictionary arguments as tensor shapes and dtypes in NVTX labels without device reads. |
 | `VLLM_SAIL_NVTX_DUMP_TOPK` | `0` | `0`, `1` | `VLLM_PPU_NVTX_DUMP_TOPK` | Include top-k details in NVTX labels. |
+| `VLLM_SAIL_NVTX_DUMP_TOPK_DIR` | `` | string | `VLLM_PPU_NVTX_DUMP_TOPK_DIR` | Save Step-5 selector and attention input CPU snapshots as `.pt` files in this directory and name them in NVTX labels; empty means print only. |
 | `VLLM_SAIL_NVTX_VFA_DUMP_SEQLEN` | `0` | `0`, `1` | `VLLM_PPU_NVTX_VFA_DUMP_SEQLEN` | Include sequence lengths in FlashAttention NVTX labels. |

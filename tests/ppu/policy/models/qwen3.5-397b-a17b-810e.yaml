@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: Qwen/Qwen3.5-397B-A17B
-recipe: tests/ppu/recipes/Qwen/Qwen3.5-397B-A17B.yaml
+recipe: recipes/models/Qwen/Qwen3.5-397B-A17B.yaml
 hardware: zhenwu_810e
 variant: w8a8_int8
 accuracy_gate:

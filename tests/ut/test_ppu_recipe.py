@@ -26,7 +26,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts" / "ci"
-RECIPES_DIR = ROOT / "tests" / "ppu" / "recipes"
+RECIPES_DIR = ROOT / "recipes" / "models"
 POLICY_DIR = ROOT / "tests" / "ppu" / "policy"
 GLM_RECIPE = RECIPES_DIR / "zai-org/GLM-5.3.yaml"
 GOLDENS = ROOT / "tests/e2e/models/_golden"
@@ -195,22 +195,28 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
 
 
 def _yaml_files() -> list[Path]:
-    return sorted(
-        p
-        for p in (ROOT / "tests" / "ppu").rglob("*.yaml")
-        if not p.name.startswith(".")
-    )
+    files: list[Path] = []
+    for root in (RECIPES_DIR, POLICY_DIR):
+        files.extend(
+            sorted(p for p in root.rglob("*.yaml") if not p.name.startswith("."))
+        )
+    return files
 
 
 def _write_yaml(path, doc):
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
 
 
+def _copy_catalog(root):
+    shutil.copytree(ROOT / "tests/ppu", root / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", root / "recipes")
+
+
 def _write_recipe_repo(root, monkeypatch, *, full_catalog=False, decode_policy=False):
     """Point the resolver, selector and runner at the same isolated catalog."""
     policy = POLICY_DIR / "models/glm-5.3.yaml"
     if full_catalog:
-        shutil.copytree(ROOT / "tests/ppu", root / "tests/ppu")
+        _copy_catalog(root)
     else:
         files = [GLM_RECIPE, policy, POLICY_DIR / "datasets/gsm8k.yaml"]
         if decode_policy:
@@ -1243,7 +1249,7 @@ def test_policy_rejects_removed_replacement_field(claims) -> None:
 @pytest.mark.parametrize("mode", ["default", "all", "on-change", "explicit"])
 def test_trusted_fast_sanity_reads_pre_retirement_pr_policies(tmp_path, mode):
     source = tmp_path / "candidate"
-    shutil.copytree(ROOT / "tests/ppu", source / "tests/ppu")
+    _copy_catalog(source)
     policy_rel = "tests/ppu/policy/models/glm-5.3.yaml"
     path = source / policy_rel
     policy = yaml.safe_load(path.read_text())
@@ -1285,7 +1291,7 @@ def test_fast_sanity_only_policy_validates_without_model_sanity() -> None:
 def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
     tmp_path, monkeypatch
 ) -> None:
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
     policy_dir = tmp_path / "tests/ppu/policy/models"
@@ -1400,7 +1406,7 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
         "",
         "fast_sanity",
         hardware=None,
-        changed_files=["tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml"],
+        changed_files=["recipes/models/moonshotai/Kimi-K2.6.yaml"],
     )["include"]
     assert {row["key"] for row in changed} == {"kimi-k2.6", "kimi-k2.6-810e"}
 
@@ -3864,10 +3870,10 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     assert "glm-5.3-decode" not in nightly_by_key
 
     # Synthetic multi-node, PD disagg, and 810E policies in an isolated tree
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
-    glm_tmp_rec = tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    glm_tmp_rec = tmp_path / "recipes/models/zai-org/GLM-5.3.yaml"
     glm_tmp_doc = yaml.safe_load(glm_tmp_rec.read_text(encoding="utf-8"))
     glm_tmp_doc["variants"]["w8a8_int8"] = {
         "precision": "w8a8_int8",
@@ -4015,10 +4021,10 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     }
     ppu_recipe.validate_serving_recipe_structure(small_bf16, context="small_bf16")
 
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
-    rec_path = tmp_path / "tests/ppu/recipes/Qwen/Qwen3-8B.yaml"
+    rec_path = tmp_path / "recipes/models/Qwen/Qwen3-8B.yaml"
     rec_path.write_text(yaml.safe_dump(small_bf16, sort_keys=False), encoding="utf-8")
 
     report = ppu_recipe.validate_paths(
@@ -4042,7 +4048,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
         qwen_pol,
         "prefill",
         model_id="Qwen/Qwen3-8B",
-        recipe="tests/ppu/recipes/Qwen/Qwen3-8B.yaml",
+        recipe="recipes/models/Qwen/Qwen3-8B.yaml",
     )
     pol_m890_path = tmp_path / "tests/ppu/policy/models/qwen3-8b.yaml"
     pol_m890_path.write_text(yaml.safe_dump(pol_m890), encoding="utf-8")
@@ -4084,11 +4090,11 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     pinned_only = copy.deepcopy(qwen_doc)
     pinned_only.pop("presets")
     pinned_only["variants"]["default"]["hardware"] = "zhenwu_m890"
-    pinned_path = tmp_path / "tests/ppu/recipes/Qwen/Qwen3-8B-Pinned.yaml"
+    pinned_path = tmp_path / "recipes/models/Qwen/Qwen3-8B-Pinned.yaml"
     pinned_path.write_text(yaml.safe_dump(pinned_only), encoding="utf-8")
     bad_810e_pol = copy.deepcopy(qwen_pol)
     bad_810e_pol["hardware"] = "zhenwu_810e"
-    bad_810e_pol["recipe"] = "tests/ppu/recipes/Qwen/Qwen3-8B-Pinned.yaml"
+    bad_810e_pol["recipe"] = "recipes/models/Qwen/Qwen3-8B-Pinned.yaml"
     with pytest.raises(
         ppu_recipe.ValidationError,
         match="targets hardware 'zhenwu_m890', incompatible with policy hardware 'zhenwu_810e'",
@@ -4121,7 +4127,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
         match="policy model_id 'zai-org/GLM-5.3' does not match recipe .* model.model_id 'Qwen/Qwen3.8-27B'",
     ):
         ppu_recipe.resolve_recipe(
-            tmp_path / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+            tmp_path / "recipes/models/Qwen/Qwen3.8-27B.yaml",
             policy_path=spoof_pol_path,
             tier="fast_sanity",
         )
@@ -4154,7 +4160,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     glm_fp8_pol_path = tmp_path / "tests/ppu/policy/models/glm-5.3-fp8-ctrl.yaml"
     glm_fp8_pol_path.write_text(yaml.safe_dump(glm_fp8_pol), encoding="utf-8")
     glm_fp8_res = ppu_recipe.resolve_recipe(
-        tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml",
+        tmp_path / "recipes/models/zai-org/GLM-5.3.yaml",
         policy_path=glm_fp8_pol_path,
         tier="fast_sanity",
     )
@@ -4185,10 +4191,10 @@ def test_topology_flag_invariant_blocks_multinode_and_disagg_bypass(
     ):
         ppu_recipe.validate_serving_recipe_structure(bypass_doc, context="bypass_mn")
 
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
-    glm_copy = tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    glm_copy = tmp_path / "recipes/models/zai-org/GLM-5.3.yaml"
     glm_copy.write_text(yaml.safe_dump(bypass_doc), encoding="utf-8")
 
     with pytest.raises(
@@ -4503,19 +4509,19 @@ def test_effective_vllm_world_size_pcp_defaults_and_runner_cap(
     assert ppu_recipe.resolve_recipe(one_path)["ppu_count"] == 1
 
     # 4. Single-node M890 selector enforces the 8-card runner cap for both TP16 and TP8xPCP2
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
     glm_tp16_doc = copy.deepcopy(glm_doc)
     glm_tp16_doc["presets"]["decode"]["topology"]["devices_per_node"] = 16
     glm_tp16_doc["presets"]["decode"]["tp"] = 16
-    (tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml").write_text(
+    (tmp_path / "recipes/models/zai-org/GLM-5.3.yaml").write_text(
         yaml.safe_dump(glm_tp16_doc), encoding="utf-8"
     )
     # Static validation still passes (preset stays available in static catalog)
     assert (
         ppu_recipe.validate_paths(
-            [tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"],
+            [tmp_path / "recipes/models/zai-org/GLM-5.3.yaml"],
             vllm_parser_mode="required",
             parser=_sample_vllm_parser(),
         )["checked_combinations"]
@@ -4539,7 +4545,7 @@ def test_effective_vllm_world_size_pcp_defaults_and_runner_cap(
     assert len(admitted) == 1 and admitted[0]["ppu_count"] == 16
 
     # Same 8-card cap catches TP8 + PCP2 (16 devices) in selector
-    (tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml").write_text(
+    (tmp_path / "recipes/models/zai-org/GLM-5.3.yaml").write_text(
         yaml.safe_dump(pcp_16), encoding="utf-8"
     )
     default_keys_pcp = {
@@ -4619,7 +4625,7 @@ def test_single_node_dp_requires_all_ranks_local_and_admits_dp8_local8_control(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     glm_path, _ = _write_recipe_repo(tmp_path, monkeypatch, full_catalog=True)
-    m3_rec_path = tmp_path / "tests/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+    m3_rec_path = tmp_path / "recipes/models/MiniMaxAI/MiniMax-M3.yaml"
     m3_pol_path = tmp_path / "tests/ppu/policy/models/minimax-m3.yaml"
     m3_doc_orig = yaml.safe_load(m3_rec_path.read_text(encoding="utf-8"))
     m3_pol_doc = yaml.safe_load(m3_pol_path.read_text(encoding="utf-8"))
@@ -4972,7 +4978,7 @@ def test_crossnode_executor_and_canonical_flag_contract(tmp_path, monkeypatch):
                 bad_mn_doc, context=f"mn_{bad_mn_exec}"
             )
         tampered_mn = ppu_recipe.resolve_recipe(
-            ROOT / "tests/ppu/recipes/zai-org/GLM-5.3.yaml", preset="decode_ep"
+            ROOT / "recipes/models/zai-org/GLM-5.3.yaml", preset="decode_ep"
         )
         tampered_mn["flags"] = [
             *tampered_mn["flags"],
@@ -5159,7 +5165,7 @@ def test_build_vllm_serve_parser_falls_back_to_common_cli_args(
 def test_pr462_p1_selector_and_runner_require_http_frontend_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    recipe_rel = Path("tests/ppu/recipes/zai-org/GLM-5.3.yaml")
+    recipe_rel = Path("recipes/models/zai-org/GLM-5.3.yaml")
     policy_rel = Path("tests/ppu/policy/models/glm-5.3-decode.yaml")
     orig_recipe = yaml.safe_load((ROOT / recipe_rel).read_text(encoding="utf-8"))
     orig_policy = yaml.safe_load((ROOT / policy_rel).read_text(encoding="utf-8"))
@@ -6041,7 +6047,7 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
             slot_cfg.setdefault("args", []).extend(auth_args)
             slot_cfg.setdefault("env", {}).update(auth_env)
             auth_rec_path = (
-                tmp_path / "tests" / "ppu" / "recipes" / f"bad_auth_{slot_name}.yaml"
+                tmp_path / "recipes" / "models" / f"bad_auth_{slot_name}.yaml"
             )
             auth_rec_path.write_text(
                 yaml.safe_dump(bad_auth_doc, sort_keys=False), encoding="utf-8"
@@ -6418,7 +6424,7 @@ def test_multivariant_assets_map_runtime_collision_isolation(tmp_path: Path) -> 
 def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     (tmp_path / "configs").mkdir()
     (tmp_path / "configs/other.yaml").write_text(
         "schema_version: custom/v1\nfoo: bar\n", encoding="utf-8"
@@ -6429,7 +6435,7 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     assert ppu_recipe.scan_stray_serving_recipes(tmp_path) == []
     assert ppu_recipe.main(["validate", "--all", "--vllm-parser", "skip"]) == 0
 
-    valid_recipe = (tmp_path / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+    valid_recipe = (tmp_path / "recipes/models/Qwen/Qwen3.8-27B.yaml").read_text(
         encoding="utf-8"
     )
 
@@ -6455,7 +6461,7 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     multi.unlink()
 
     # 3. Misnamed .yml inside recipes/ is rejected so it cannot bypass *.yaml discovery.
-    bad_ext = tmp_path / "tests/ppu/recipes/Qwen/Stray.yml"
+    bad_ext = tmp_path / "recipes/models/Qwen/Stray.yml"
     bad_ext.write_text(valid_recipe, encoding="utf-8")
     with pytest.raises(ppu_recipe.ValidationError, match="Stray.yml"):
         ppu_recipe.scan_stray_serving_recipes(tmp_path)
@@ -6484,7 +6490,7 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
         target.unlink()
 
     # 5. Hidden dotfile inside recipes/ containing ppu-serving/v1 is also rejected.
-    hidden = tmp_path / "tests/ppu/recipes/Qwen/.hidden.yaml"
+    hidden = tmp_path / "recipes/models/Qwen/.hidden.yaml"
     hidden.write_text(escaped_recipe, encoding="utf-8")
     with pytest.raises(ppu_recipe.ValidationError, match=r"\.hidden\.yaml"):
         ppu_recipe.scan_stray_serving_recipes(tmp_path)
@@ -6543,13 +6549,43 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     benign_tag.unlink()
 
 
+def test_resolved_command_diff_matches_recipes_across_layouts(tmp_path: Path) -> None:
+    base_dir = tmp_path / "base"
+    head_dir = tmp_path / "head"
+    model_path = "Qwen/Qwen3.8-27B.yaml"
+    base_path = base_dir / "tests/ppu/recipes" / model_path
+    head_path = head_dir / "recipes/models" / model_path
+    for path in (base_path, head_path):
+        path.parent.mkdir(parents=True)
+        shutil.copyfile(RECIPES_DIR / model_path, path)
+
+    diff = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_dir, head_root=head_dir, only_when_changed=True
+    )
+    assert "No resolved argv, env, or tier changes" in diff
+    assert "| Target |" not in diff
+
+    recipe = yaml.safe_load(head_path.read_text())
+    recipe["variants"]["tp1"]["extra_args"].extend(["--max-model-len", "8192"])
+    head_path.write_text(yaml.safe_dump(recipe))
+    diff = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_dir, head_root=head_dir, only_when_changed=True
+    )
+    rows = [line for line in diff.splitlines() if line.startswith("| `")]
+    assert len(rows) == 1
+    row = rows[0]
+    assert f"`recipes/models/{model_path} (tp1, zhenwu_m890, baseline)`" in row
+    assert "`- --max-model-len 16384`" in row
+    assert "`+ --max-model-len 8192`" in row
+
+
 def test_resolved_command_diff_and_pr_template(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base_dir = tmp_path / "base"
     head_dir = tmp_path / "head"
-    shutil.copytree(ROOT / "tests/ppu", base_dir / "tests/ppu")
-    shutil.copytree(ROOT / "tests/ppu", head_dir / "tests/ppu")
+    _copy_catalog(base_dir)
+    _copy_catalog(head_dir)
 
     # 1. Unchanged trees with --only-when-changed emit empty string.
     assert (
@@ -6563,7 +6599,7 @@ def test_resolved_command_diff_and_pr_template(
     )
 
     # 2. Modify recipe flag/env and policy tier; verify diff table & sign-off checklist.
-    qwen_head = head_dir / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+    qwen_head = head_dir / "recipes/models/Qwen/Qwen3.8-27B.yaml"
     qwen_doc = yaml.safe_load(qwen_head.read_text(encoding="utf-8"))
     qwen_doc["ppu"]["topology"]["devices_per_node"] = 4
     qwen_doc["model"]["base_args"] = [
@@ -6598,7 +6634,7 @@ def test_resolved_command_diff_and_pr_template(
         include_signoff_hint=True,
     )
     assert "## Resolved Command Diff (base -> head)" in diff_md
-    assert "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml" in diff_md
+    assert "recipes/models/Qwen/Qwen3.8-27B.yaml" in diff_md
     assert "--tensor-parallel-size 2" in diff_md
     assert "--tensor-parallel-size 4" in diff_md
     assert "+ VLLM_ENGINE_READY_TIMEOUT_S=4800" in diff_md
@@ -6607,8 +6643,8 @@ def test_resolved_command_diff_and_pr_template(
 
     # 3. Notes-only metadata edit reports no resolved changes without error.
     meta_head = tmp_path / "meta_head"
-    shutil.copytree(ROOT / "tests/ppu", meta_head / "tests/ppu")
-    glm_meta = meta_head / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    _copy_catalog(meta_head)
+    glm_meta = meta_head / "recipes/models/zai-org/GLM-5.3.yaml"
     glm_doc = yaml.safe_load(glm_meta.read_text(encoding="utf-8"))
     glm_doc["notes"] = (glm_doc.get("notes", "") + " Updated note.").strip()
     glm_meta.write_text(yaml.safe_dump(glm_doc, sort_keys=False), encoding="utf-8")
@@ -6621,7 +6657,7 @@ def test_resolved_command_diff_and_pr_template(
 
     # 4. Real git commit comparison via CLI `diff --base-ref`.
     git_repo = tmp_path / "git_repo"
-    shutil.copytree(ROOT / "tests/ppu", git_repo / "tests/ppu")
+    _copy_catalog(git_repo)
     subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=git_repo, check=True)
     subprocess.run(
@@ -6634,7 +6670,7 @@ def test_resolved_command_diff_and_pr_template(
     base_sha = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=git_repo, text=True
     ).strip()
-    shutil.copy2(qwen_head, git_repo / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+    shutil.copy2(qwen_head, git_repo / "recipes/models/Qwen/Qwen3.8-27B.yaml")
     cli_md = ppu_recipe.render_resolved_diff_markdown(
         base_ref=base_sha,
         repo_root=git_repo,
@@ -6672,10 +6708,10 @@ def test_resolved_command_diff_and_pr_template(
 
     # 7. Redaction error never leaks raw private IP literals in diagnostics.
     leak_base = tmp_path / "leak_base"
-    shutil.copytree(ROOT / "tests/ppu", leak_base / "tests/ppu")
-    qwen_leak = leak_base / "tests/ppu/recipes/Qwen/10.24.3.8.yaml"
+    _copy_catalog(leak_base)
+    qwen_leak = leak_base / "recipes/models/Qwen/10.24.3.8.yaml"
     qwen_leak.write_text(
-        (leak_base / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+        (leak_base / "recipes/models/Qwen/Qwen3.8-27B.yaml").read_text(
             encoding="utf-8"
         ),
         encoding="utf-8",
@@ -6689,8 +6725,8 @@ def test_resolved_command_diff_and_pr_template(
     assert "10.24.3.8" not in str(exc_info.value)
 
     args_leak_base = tmp_path / "args_leak_base"
-    shutil.copytree(ROOT / "tests/ppu", args_leak_base / "tests/ppu")
-    qwen_args_leak = args_leak_base / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+    _copy_catalog(args_leak_base)
+    qwen_args_leak = args_leak_base / "recipes/models/Qwen/Qwen3.8-27B.yaml"
     qwen_args_doc = yaml.safe_load(qwen_args_leak.read_text(encoding="utf-8"))
     qwen_args_doc["model"]["base_args"] = [
         *qwen_args_doc["model"]["base_args"],
@@ -6720,8 +6756,8 @@ def test_resolved_command_diff_and_pr_template(
     assert fake_cred not in str(cred_exc.value)
 
     cred_cli_root = tmp_path / "cred_cli"
-    shutil.copytree(ROOT / "tests/ppu", cred_cli_root / "tests/ppu")
-    cred_cli_rec = cred_cli_root / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    _copy_catalog(cred_cli_root)
+    cred_cli_rec = cred_cli_root / "recipes/models/zai-org/GLM-5.3.yaml"
     cred_cli_rec.write_text(yaml.safe_dump(cred_rec, sort_keys=False), encoding="utf-8")
     proc = subprocess.run(
         [
@@ -7842,7 +7878,7 @@ def test_diff_reports_historical_base_noop_long_context_deletions(
 
     base_root = tmp_path / "base"
     head_root = tmp_path / "head"
-    rel_recipe = Path("tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml")
+    rel_recipe = Path("recipes/models/moonshotai/Kimi-K2.6.yaml")
     for root_dir, doc in ((base_root, base_doc), (head_root, kimi_doc)):
         target = root_dir / rel_recipe
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -7877,6 +7913,86 @@ def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
     assert ppu_recipe.render_ci_matrix_markdown() == (
         ROOT / "tests" / "ppu" / "README.md"
     ).read_text(encoding="utf-8")
+
+
+def test_export_recipe_bundle_v1_structure_and_ci_only_filtering(
+    tmp_path: Path,
+) -> None:
+    bundle = ppu_recipe.export_recipe_bundle()
+    assert bundle["schema_version"] == "sail-recipe-bundle/v1"
+    assert bundle["source"]["recipes_dir"] == "recipes/models"
+    by_id = {m["model_id"]: m for m in bundle["models"]}
+    assert all(v["sources"] for m in by_id.values() for v in m["variants"])
+    assert "zai-org/GLM-5.3" in by_id
+    assert "Qwen/Qwen3.8-27B" in by_id
+    assert all(
+        e["preset"] != "prefill_light_perf"
+        for e in by_id["deepseek-ai/DeepSeek-V4.1-Flash"]["entries"]
+    )
+    for tier in ("fast_sanity", "model_sanity"):
+        assert {
+            (m["model_id"], e["variant"], e["hardware"], e["preset"])
+            for m in bundle["models"]
+            for e in m["entries"]
+            if tier in e["gate_tiers"]
+        } == {
+            (r["model_id"], r["variant"], r["hardware"], r["preset"])
+            for _, r in ppu_e2e_select._recipe_entries("", tier, hardware=None)
+        }
+
+    # Qwen3.8-27B marks its CI-only TP1 probe with doc_tier=ci_only.
+    qwen27b = by_id["Qwen/Qwen3.8-27B"]
+    assert qwen27b["meta"]["provider"] == "Qwen"
+    assert [v["name"] for v in qwen27b["variants"]] == ["default"]
+
+    full_bundle = ppu_recipe.export_recipe_bundle(include_ci_only=True)
+    full_qwen27b = {m["model_id"]: m for m in full_bundle["models"]}["Qwen/Qwen3.8-27B"]
+    full_qwen_variants = {v["name"]: v for v in full_qwen27b["variants"]}
+    assert full_qwen_variants.keys() == {"default", "tp1"}
+    assert full_qwen_variants["tp1"]["sources"] == qwen27b["variants"][0]["sources"]
+
+    # GLM-5.3 carries public sources and pd_router metadata on pd_prefill.
+    glm = by_id["zai-org/GLM-5.3"]
+    assert glm["meta"]["title"] == "GLM-5.3"
+    assert glm["meta"]["provider"] == "GLM"
+    glm_fp8 = next(v for v in glm["variants"] if v["name"] == "fp8")
+    assert glm_fp8["sources"] == {
+        "modelscope": "T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+    }
+    pd_prefill = [e for e in glm["entries"] if e["preset"] == "pd_prefill"]
+    assert pd_prefill
+    assert pd_prefill[0]["pd_router"]["kind"] == "vllm_router"
+    assert pd_prefill[0]["pd_router"]["kv_connector"] == "mooncake"
+
+    # CLI export writes valid JSON without leaking sensitive values.
+    out_path = tmp_path / "recipes-bundle.json"
+    rc = ppu_recipe.main(["export", "--format", "bundle-v1", "--output", str(out_path)])
+    assert rc == 0
+    loaded = json.loads(out_path.read_text(encoding="utf-8"))
+    assert loaded["schema_version"] == "sail-recipe-bundle/v1"
+    assert len(loaded["models"]) == len(bundle["models"])
+
+
+def test_doc_metadata_validation_rejects_bad_sources_and_router() -> None:
+    glm = copy.deepcopy(
+        yaml.safe_load((RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text())
+    )
+    bad_meta = copy.deepcopy(glm)
+    bad_meta["meta"]["architecture"] = "invalid_arch"
+    with pytest.raises(ppu_recipe.ValidationError, match="architecture invalid"):
+        ppu_recipe.validate_serving_recipe_structure(bad_meta, context="bad_meta")
+
+    bad_source = copy.deepcopy(glm)
+    bad_source["variants"]["default"]["sources"] = {
+        "modelscope": "https://modelscope.cn/models/T-HEAD/GLM-5.3"
+    }
+    with pytest.raises(ppu_recipe.ValidationError, match="ModelScope repo ID"):
+        ppu_recipe.validate_serving_recipe_structure(bad_source, context="bad_source")
+
+    bad_router = copy.deepcopy(glm)
+    bad_router["presets"]["prefill"]["pd_router"] = {"kind": "vllm_router"}
+    with pytest.raises(ppu_recipe.ValidationError, match="only allowed on pd_prefill"):
+        ppu_recipe.validate_serving_recipe_structure(bad_router, context="bad_router")
 
 
 def test_ci_coverage_summary_deduplicates_hard_gates() -> None:
@@ -7967,7 +8083,7 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
             pids_file = Path(sys.argv[2])
             results_dir = Path(sys.argv[3])
             mode, sigterm_phase, policy_slug = sys.argv[4:7]
-            recipe = Path(sys.argv[1]) / "tests/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+            recipe = Path(sys.argv[1]) / "recipes/models/MiniMaxAI/MiniMax-M3.yaml"
             policy = Path(sys.argv[1]) / "tests/ppu/policy/models" / (policy_slug + ".yaml")
             ready_file = pids_file.with_suffix(".ready")
             cleanup_file = pids_file.with_suffix(".cleanup")

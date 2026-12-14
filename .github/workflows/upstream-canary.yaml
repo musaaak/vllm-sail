@@ -586,12 +586,26 @@ jobs:
             python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt
             SAIL_ROOT="$PWD"
             export SAIL_ROOT
+            BISECT_MAX_STAGE="$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          stage = json.loads(Path("/tmp/post-merge-cpu/cpu-result.json").read_text(encoding="utf-8")).get("stage")
+          if stage in ("compat_check", "plugin_registration", "patch_contracts", "patch_drift", "kernel_port_check"):
+              print(stage)
+          PY
+            )"
+            export BISECT_MAX_STAGE
             # shellcheck disable=SC2016
             probe_cmd='
               set -euo pipefail
               base_arg=()
               if [[ -f /tmp/post-merge-cpu/prev-baseline.json ]]; then
                 base_arg=(--previous-baseline /tmp/post-merge-cpu/prev-baseline.json)
+              fi
+              stage_arg=()
+              if [[ -n "${BISECT_MAX_STAGE:-}" ]]; then
+                stage_arg=(--max-stage "${BISECT_MAX_STAGE}")
               fi
               python3 "${SAIL_ROOT}/scripts/ci/ppu_upstream_post_merge.py" cpu-bisect-probe \
                 --vllm-repo /tmp/vllm-src \
@@ -600,6 +614,7 @@ jobs:
                 --candidate-sha "${CANDIDATE_SHA}" \
                 --verified-pin-file "${SAIL_ROOT}/.github/vllm-main-verified.commit" \
                 "${base_arg[@]}" \
+                "${stage_arg[@]}" \
                 --pip-index-url "${SAIL_PIP_INDEX_URL}" \
                 --output-json "${PROBE_RESULT_JSON}"
             '
@@ -927,7 +942,7 @@ jobs:
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.expected }}
           PPU_CI_CANDIDATE_UPSTREAM_COMMIT: ${{ steps.upstream.outputs.candidate }}
           MODEL_ID: Qwen/Qwen3.8-27B
-          RECIPE_PATH: tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+          RECIPE_PATH: recipes/models/Qwen/Qwen3.8-27B.yaml
           POLICY_PATH: tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml
           TIER: fast_sanity
           PPU_CI_RECIPE_HARDWARE: zhenwu_m890

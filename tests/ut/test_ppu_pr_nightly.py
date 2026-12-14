@@ -83,6 +83,7 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
     for filename in ("ppu_e2e_select.py", "ppu_recipe.py"):
         shutil.copy(ROOT / "scripts/ci" / filename, selector_dir)
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     policy_dir = tmp_path / "tests/ppu/policy/models"
     shutil.copy(policy_dir / "glm-5.3.yaml", policy_dir / "new-pr-policy.yaml")
     recipe_cases, matrix = resolve_cases(tmp_path, "new-pr-policy", True)
@@ -531,7 +532,7 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
             "PPU_CI_DG_CACHE_DIR": str(dg_cache),
             "GSM8K_DATASET_PATH": str(gsm8k),
             "MODEL_ID": "test/model",
-            "RECIPE_PATH": "tests/ppu/recipes/test.yaml",
+            "RECIPE_PATH": "recipes/models/test.yaml",
             "POLICY_PATH": "tests/ppu/policy/models/test.yaml",
             "TIER": "model_sanity",
             "PRESET": "",

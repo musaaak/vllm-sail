@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath
 MANIFEST = "wheel-manifest.json"
 RECIPES_ARCHIVE = "recipes.tar.gz"
 RECIPE_BUNDLE_INPUTS = (
+    "recipes",
     "tests/ppu",
     "scripts/ci/ppu_recipe.py",
 )
@@ -328,8 +329,8 @@ def _recipe_bundle_files(source: Path) -> list[tuple[str, Path]]:
                 )
             rel_posix = _safe_archive_relpath(rel_res)
             collected[rel_posix] = candidate
-    if not any(path.startswith("tests/ppu/recipes/") for path in collected):
-        raise ValueError("recipe bundle must contain tests/ppu/recipes entries")
+    if not any(path.startswith("recipes/models/") for path in collected):
+        raise ValueError("recipe bundle must contain recipes/models entries")
     if "scripts/ci/ppu_recipe.py" not in collected:
         raise ValueError("recipe bundle must contain scripts/ci/ppu_recipe.py")
     return sorted(collected.items())

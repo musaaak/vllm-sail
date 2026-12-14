@@ -435,7 +435,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
             ["glm-5.3-decode"],
         ),
         (
-            ["tests/ppu/recipes/zai-org/GLM-5.3.yaml"],
+            ["recipes/models/zai-org/GLM-5.3.yaml"],
             ["glm-5.3-decode", "glm-5.3"],
         ),
         (
@@ -447,7 +447,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
             ["qwen3.8-27b"],
         ),
         (
-            ["tests/ppu/recipes/moonshotai/Kimi-K3.1-Pro.yaml"],
+            ["recipes/models/moonshotai/Kimi-K3.1-Pro.yaml"],
             [],
         ),
     ],

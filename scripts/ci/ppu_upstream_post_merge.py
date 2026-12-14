@@ -113,6 +113,13 @@ SAIL_INTERNAL_ONLY_STAGES = frozenset(
         "kernel_port_check",
     }
 )
+CPU_FAST_CHECK_STAGE_ORDER = (
+    "compat_check",
+    "plugin_registration",
+    "patch_contracts",
+    "patch_drift",
+    "kernel_port_check",
+)
 VALID_NON_PPU_REPRO_MODES = ("cpu_empty_build", "stub_plugin_cpu")
 VALID_REPRO_KINDS = (
     "cpu_empty_build",
@@ -5326,6 +5333,27 @@ def verify_non_ppu_reproducer(
     )
 
 
+def _is_deterministic_sail_baseline_failure(bisect_meta: dict[str, Any]) -> bool:
+    if (
+        bisect_meta.get("bisect_status") != "baseline_control_failed"
+        or str(bisect_meta.get("stage") or "").strip() not in SAIL_INTERNAL_ONLY_STAGES
+    ):
+        return False
+    history = bisect_meta.get("history")
+    if not isinstance(history, list):
+        return False
+    for entry in history:
+        if (
+            isinstance(entry, dict)
+            and entry.get("role") == "baseline_control"
+            and entry.get("status") == "fail"
+        ):
+            entry_stage = str(entry.get("stage") or "").strip()
+            if not entry_stage or entry_stage in SAIL_INTERNAL_ONLY_STAGES:
+                return True
+    return False
+
+
 def classify_failure(
     outcome: ProbeOutcome,
     *,
@@ -5655,6 +5683,7 @@ def render_sail_bucket_issue(
     stage: str,
     target_signature: str,
     run_url: str = "",
+    baseline_control_failed: bool = False,
 ) -> tuple[str, str]:
     """Render ``(title, body)`` for bucketed tracking inside ``vllm-project/vllm-sail``."""
     safe_stage = stage if stage in VALID_STAGES else "patch_drift"
@@ -5682,6 +5711,11 @@ def render_sail_bucket_issue(
         f"- **Tested `vllm-sail` SHA:** `{sail}`",
         f"- **Container image digest:** `{img}`",
     ]
+    if baseline_control_failed:
+        lines.append(
+            "- **Bisect baseline control:** verified pin also failed deterministically "
+            "(`baseline_control_failed`)"
+        )
     if safe_url:
         lines.append(f"- **Public Actions run:** {safe_url}")
     body = "\n".join(lines) + "\n"
@@ -5715,6 +5749,7 @@ def publish_sanitized_channels(
     non_ppu_repro: NonPpuReproEvidence | None = None,
     first_failing_author: str = "",
     known_soft_drift_count: int = 0,
+    baseline_control_failed: bool = False,
     run_url: str = "",
     public_dir: Path,
     step_summary_path: Path | None = None,
@@ -5799,6 +5834,7 @@ def publish_sanitized_channels(
             stage=triage["stage"],
             target_signature=triage["target_signature"],
             run_url=safe_url,
+            baseline_control_failed=baseline_control_failed,
         )
 
     public_summary: dict[str, Any] = {
@@ -6599,6 +6635,28 @@ if not any(
 """
 
 
+def _cpu_fast_check_stage_rank(max_stage: str) -> int | None:
+    stage = max_stage.strip()
+    if not stage:
+        return None
+    try:
+        return CPU_FAST_CHECK_STAGE_ORDER.index(stage)
+    except ValueError:
+        raise ValueError(f"invalid CPU fast-check max stage: {max_stage!r}") from None
+
+
+def _is_cpu_check_infra_returncode(
+    returncode: int, *, deterministic_codes: frozenset[int] = frozenset({1})
+) -> bool:
+    """Return True when a CPU fast-check subprocess exit indicates runner/env failure."""
+    return (
+        returncode < 0
+        or returncode >= 128
+        or returncode in _INFRA_EXIT_CODES
+        or returncode not in deterministic_codes
+    )
+
+
 def run_sdk_cpu_fast_check(
     *,
     vllm_src: Path,
@@ -6608,8 +6666,10 @@ def run_sdk_cpu_fast_check(
     previous_baseline: Path | None = None,
     output_json: Path,
     python_exe: str = sys.executable,
+    max_stage: str = "",
 ) -> int:
     """Execute SDK-container CPU compatibility checks against ``vllm_src``."""
+    max_rank = _cpu_fast_check_stage_rank(max_stage)
     target = _require_sha1(target_sha, "target_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
     env = dict(os.environ)
@@ -6652,21 +6712,31 @@ def run_sdk_cpu_fast_check(
         assert_zero_sensitive_leaks(text, staging_paths=[output_json])
         output_json.parent.mkdir(parents=True, exist_ok=True)
         output_json.write_text(text, encoding="utf-8")
-        return 0 if outcome.status == "pass" else 1
+        if outcome.status == "pass":
+            return 0
+        if outcome.status == "infra_error":
+            return 2
+        return 1
 
     with tempfile.TemporaryDirectory(prefix="cpu-nvml-shim-") as shim_dir:
         Path(shim_dir, "sitecustomize.py").write_text(
             _CPU_FAST_CHECK_NVML_SHIM, encoding="utf-8"
         )
-        # Step 1: check_vllm_compatibility + register() + register_out_of_tree()
-        reg_code = (
-            "import json\n"
-            "import vllm_sail\n"
-            "from vllm_sail.compat import check_vllm_compatibility\n"
-            "check_vllm_compatibility(force=True)\n"
-            "vllm_sail.register()\n"
-            "vllm_sail.register_out_of_tree()\n"
-        )
+        # Step 1: check_vllm_compatibility (+ register/register_out_of_tree unless compat_check only)
+        if max_rank == 0:
+            reg_code = (
+                "from vllm_sail.compat import check_vllm_compatibility\n"
+                "check_vllm_compatibility(force=True)\n"
+            )
+        else:
+            reg_code = (
+                "import json\n"
+                "import vllm_sail\n"
+                "from vllm_sail.compat import check_vllm_compatibility\n"
+                "check_vllm_compatibility(force=True)\n"
+                "vllm_sail.register()\n"
+                "vllm_sail.register_out_of_tree()\n"
+            )
         reg = subprocess.run(
             [python_exe, "-c", reg_code],
             cwd="/tmp",
@@ -6679,25 +6749,36 @@ def run_sdk_cpu_fast_check(
             errors="replace",
         )
         if reg.returncode != 0:
+            is_infra = _is_cpu_check_infra_returncode(reg.returncode)
             combined = (reg.stderr + "\n" + reg.stdout).strip() or (
                 f"ERROR: registration subprocess exited with rc={reg.returncode}"
             )
-            matched_public = next(
-                (sym for sym in PUBLIC_PLUGIN_SYMBOLS if sym in combined),
-                "",
-            )
-            is_public = "vllm_sail/patch/" not in combined and bool(matched_public)
-            sig = matched_public if is_public else "vllm_sail.register_out_of_tree"
-            if not is_public:
+            if max_rank == 0:
+                is_public = False
                 m = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", combined)
-                if m:
-                    sig = m.group(1)
-            stage = (
-                "compat_check"
-                if "candidate mode requires" in combined
-                or "requires verified vLLM commit" in combined
-                else "plugin_registration"
-            )
+                sig = m.group(1) if m else "vllm_sail.compat.check_vllm_compatibility"
+                stage = "compat_check"
+            else:
+                matched_public = next(
+                    (sym for sym in PUBLIC_PLUGIN_SYMBOLS if sym in combined),
+                    "",
+                )
+                is_public = (
+                    (not is_infra)
+                    and "vllm_sail/patch/" not in combined
+                    and bool(matched_public)
+                )
+                sig = matched_public if is_public else "vllm_sail.register_out_of_tree"
+                if not is_public:
+                    m = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", combined)
+                    if m:
+                        sig = m.group(1)
+                stage = (
+                    "compat_check"
+                    if "candidate mode requires" in combined
+                    or "requires verified vLLM commit" in combined
+                    else "plugin_registration"
+                )
             err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
                 combined,
                 stage=stage,
@@ -6705,14 +6786,17 @@ def run_sdk_cpu_fast_check(
             )
             return _write_result(
                 ProbeOutcome(
-                    status="fail",
+                    status="infra_error" if is_infra else "fail",
                     stage=stage,
                     target_signature=sig,
-                    is_public_plugin_interface=is_public,
+                    is_public_plugin_interface=False if is_infra else is_public,
                 ),
                 error_summary=err_sum,
                 traceback_excerpt=tb_excerpt,
             )
+
+        if max_rank is not None and max_rank <= 1:
+            return _write_result(ProbeOutcome(status="pass"))
 
         # Step 2: static upstream_source AST contract checks
         contracts = subprocess.run(
@@ -6734,6 +6818,7 @@ def run_sdk_cpu_fast_check(
             errors="replace",
         )
         if contracts.returncode != 0:
+            is_infra = _is_cpu_check_infra_returncode(contracts.returncode)
             combined_contracts = (
                 contracts.stdout + "\n" + contracts.stderr
             ).strip() or (
@@ -6748,7 +6833,7 @@ def run_sdk_cpu_fast_check(
             )
             return _write_result(
                 ProbeOutcome(
-                    status="fail",
+                    status="infra_error" if is_infra else "fail",
                     stage="patch_contracts",
                     target_signature=sig,
                     is_public_plugin_interface=False,
@@ -6756,6 +6841,9 @@ def run_sdk_cpu_fast_check(
                 error_summary=err_sum,
                 traceback_excerpt=tb_excerpt,
             )
+
+        if max_rank is not None and max_rank <= 2:
+            return _write_result(ProbeOutcome(status="pass"))
 
         # Step 3: check_patch_drift.py (incremental vs known baseline soft drift)
         drift_json = output_json.parent / "patch-drift-eval.json"
@@ -6801,6 +6889,7 @@ def run_sdk_cpu_fast_check(
     else:
         drift_data = {}
     if drift.returncode != 0:
+        is_infra = _is_cpu_check_infra_returncode(drift.returncode)
         candidates = (
             list(drift_data.get("removed") or [])
             + list(drift_data.get("incremental_drifted") or [])
@@ -6818,7 +6907,7 @@ def run_sdk_cpu_fast_check(
         )
         return _write_result(
             ProbeOutcome(
-                status="fail",
+                status="infra_error" if is_infra else "fail",
                 stage="patch_drift",
                 target_signature=sig,
                 is_public_plugin_interface=False,
@@ -6826,6 +6915,9 @@ def run_sdk_cpu_fast_check(
             error_summary=err_sum,
             traceback_excerpt=tb_excerpt,
         )
+
+    if max_rank is not None and max_rank <= 3:
+        return _write_result(ProbeOutcome(status="pass"))
 
     # Step 4: Tier-A kernel manifest & op schema parity (+ sailify port --check if installed)
     kernel_problems = check_kernel_manifest_compatibility(vllm_src, sail_root=sail_root)
@@ -6846,15 +6938,35 @@ def run_sdk_cpu_fast_check(
             traceback_excerpt=tb_excerpt,
         )
 
-    has_sailify = (
-        subprocess.run(
-            [python_exe, "-c", "import sailify"],
-            env=env,
-            capture_output=True,
-        ).returncode
-        == 0
+    sailify_probe = subprocess.run(
+        [python_exe, "-c", "import sailify"],
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
-    if has_sailify:
+    if sailify_probe.returncode != 0 and _is_cpu_check_infra_returncode(
+        sailify_probe.returncode
+    ):
+        raw_sailify = (sailify_probe.stderr + "\n" + sailify_probe.stdout).strip() or (
+            f"ERROR: sailify import probe exited with rc={sailify_probe.returncode}"
+        )
+        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+            raw_sailify,
+            stage="kernel_port_check",
+            target_signature="sailify",
+        )
+        return _write_result(
+            ProbeOutcome(
+                status="infra_error",
+                stage="kernel_port_check",
+                target_signature="sailify",
+                is_public_plugin_interface=False,
+            ),
+            error_summary=err_sum,
+            traceback_excerpt=tb_excerpt,
+        )
+    if sailify_probe.returncode == 0:
         port_check = subprocess.run(
             [
                 python_exe,
@@ -6870,6 +6982,19 @@ def run_sdk_cpu_fast_check(
             errors="replace",
         )
         if port_check.returncode != 0:
+            is_infra = _is_cpu_check_infra_returncode(port_check.returncode)
+            # port_upstream_kernels.py returns 2 for both environment/CLI setup
+            # failures and deterministic PortError/ManifestError drift diagnostics.
+            if (
+                port_check.returncode == 2
+                and re.search(r"(?m)^ERROR:\s+\S", port_check.stderr)
+                and not re.search(
+                    r"(?m)^(?:usage:\s+|ERROR: .* has no csrc/ directory$"
+                    r"|ERROR: porting a kernel corpus requires the sailify translator)",
+                    port_check.stderr,
+                )
+            ):
+                is_infra = False
             combined_port = (port_check.stderr + "\n" + port_check.stdout).strip() or (
                 f"ERROR: port_upstream_kernels --check exited with rc={port_check.returncode}"
             )
@@ -6882,7 +7007,7 @@ def run_sdk_cpu_fast_check(
             )
             return _write_result(
                 ProbeOutcome(
-                    status="fail",
+                    status="infra_error" if is_infra else "fail",
                     stage="kernel_port_check",
                     target_signature=sig,
                     is_public_plugin_interface=False,
@@ -8468,8 +8593,10 @@ def run_cpu_bisect_probe(
     output_json: Path,
     python_exe: str | None = None,
     timeout_sec: int = 900,
+    max_stage: str = "",
 ) -> int:
     """Install and run SDK CPU fast check for ``candidate_sha`` in an isolated worktree."""
+    _cpu_fast_check_stage_rank(max_stage)
     py_exe = python_exe or sys.executable
     cand = _require_sha1(candidate_sha, "candidate_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
@@ -8709,6 +8836,7 @@ def run_cpu_bisect_probe(
                 previous_baseline=previous_baseline,
                 output_json=output_json,
                 python_exe=py_exe,
+                **({"max_stage": max_stage} if max_stage.strip() else {}),
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
@@ -9603,7 +9731,7 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir "${OUT_DIR}" .
                 EXPECTED_SAIL_COMMIT=sail_sha,
                 REQUIRE_PR_ARTIFACT="false",
                 MODEL_ID="Qwen/Qwen3.8-27B",
-                RECIPE_PATH="tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+                RECIPE_PATH="recipes/models/Qwen/Qwen3.8-27B.yaml",
                 POLICY_PATH="tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml",
                 TIER="fast_sanity",
                 PPU_CI_DEVICE_COUNT="1",
@@ -9830,6 +9958,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
     )
     p_cpu.add_argument("--previous-baseline", type=Path, default=None)
+    p_cpu.add_argument("--max-stage", default="")
     p_cpu.add_argument("--output-json", type=Path, required=True)
 
     p_cpu_deps = sub.add_parser("install-cpu-deps")
@@ -9971,6 +10100,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
     )
     p_cpu_probe.add_argument("--previous-baseline", type=Path, default=None)
+    p_cpu_probe.add_argument("--max-stage", default="")
     p_cpu_probe.add_argument("--pip-index-url", default="")
     p_cpu_probe.add_argument("--output-json", type=Path, required=True)
     p_cpu_probe.add_argument("--timeout-sec", type=int, default=900)
@@ -10030,6 +10160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_json=args.output_json,
             python_exe=sys.executable,
             timeout_sec=args.timeout_sec,
+            **({"max_stage": args.max_stage} if args.max_stage.strip() else {}),
         )
 
     if args.command == "ppu-bisect-probe":
@@ -10137,6 +10268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verified_pin=verified_pin,
             previous_baseline=args.previous_baseline,
             output_json=args.output_json,
+            **({"max_stage": args.max_stage} if args.max_stage.strip() else {}),
         )
 
     if args.command == "install-cpu-deps":
@@ -10522,13 +10654,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             except (OSError, ValueError):
                 non_ppu_repro = None
 
+        det_sail_baseline_fail = _is_deterministic_sail_baseline_failure(bisect_meta)
+        bisect_status = bisect_meta.get("bisect_status")
         effective_status = args.status
         if (
             cpu_meta.get("status") == "infra_error"
-            or bisect_meta.get("bisect_status")
-            in (
-                "baseline_control_failed",
-                "aborted_infra_error",
+            or bisect_status == "aborted_infra_error"
+            or (
+                bisect_status == "baseline_control_failed"
+                and not det_sail_baseline_fail
             )
             or (
                 args.failure_stage == "wheel_build"
@@ -10547,9 +10681,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ):
             effective_cpu_status = str(cpu_meta["status"])
         effective_ppu_status = args.ppu_status
-        if effective_ppu_status == "fail" and bisect_meta.get("bisect_status") in (
-            "baseline_control_failed",
-            "aborted_infra_error",
+        if (
+            effective_ppu_status == "fail"
+            and bisect_status in ("baseline_control_failed", "aborted_infra_error")
+            and not det_sail_baseline_fail
         ):
             effective_ppu_status = "infra_error"
         measured_stage = str(
@@ -10663,6 +10798,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             non_ppu_repro=non_ppu_repro,
             first_failing_author=resolved_author,
             known_soft_drift_count=soft_drift,
+            baseline_control_failed=det_sail_baseline_fail,
             run_url=args.run_url,
             public_dir=args.public_dir,
             step_summary_path=args.step_summary,

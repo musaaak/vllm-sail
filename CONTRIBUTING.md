@@ -268,7 +268,7 @@ policy's `prefill_light_perf` preset from the repository root.
 
 ```bash
 python3 scripts/ci/ppu_recipe.py resolve \
-  --recipe tests/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml \
+  --recipe recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml \
   --policy tests/ppu/policy/models/deepseek-v4.1-flash.yaml \
   --tier light_perf | python3 -c 'import json, shlex, sys; print(shlex.join(json.load(sys.stdin)["argv"]))'
 ```

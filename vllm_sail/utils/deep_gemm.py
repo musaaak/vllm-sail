@@ -21,10 +21,16 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
 from vllm.platforms import current_platform
-from vllm.utils.import_utils import has_deep_gemm
+from vllm.utils.import_utils import has_deep_gemm as _has_deep_gemm
 from vllm.utils.math_utils import cdiv
 
 import vllm_sail.envs as ppu_envs
+
+
+@torch.compiler.assume_constant_result
+def has_deep_gemm() -> bool:
+    return _has_deep_gemm()
+
 
 best_configs = None
 MAX_DECODE_BS = 1025
@@ -1612,9 +1618,14 @@ def should_use_deepgemm_for_fp8_linear(
 
 
 @functools.cache
+def _is_ppu_15() -> bool:
+    return current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
+
+
+@torch.compiler.assume_constant_result
 def is_ppu_15() -> bool:
     """Return `True` on PPU 1.5 (890p), which reports capability (8, 9)."""
-    return current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
+    return _is_ppu_15()
 
 
 # Process-level invariants for the BF16 dense dispatch, resolved once at
@@ -1821,7 +1832,9 @@ def should_use_deepgemm_for_bf16_linear(
                 return False
 
         return (
-            x.dtype == torch.bfloat16
+            x.is_cuda
+            and weight.is_cuda
+            and x.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
             and x.is_contiguous()
             and weight.is_contiguous()

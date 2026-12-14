@@ -147,9 +147,7 @@ def low_latency_linear(monkeypatch):
 
 
 @pytest.mark.parametrize("eligible", [True, False])
-def test_low_latency_linear_consults_the_bf16_dense_gate(
-    low_latency_linear, eligible
-):
+def test_low_latency_linear_consults_the_bf16_dense_gate(low_latency_linear, eligible):
     """Only the gate decides; the custom op is called with no bias.
 
     ``should_use_deepgemm_for_bf16_linear`` already encodes the
@@ -212,3 +210,161 @@ def test_low_latency_consumers_list_every_by_name_importer(upstream_source_root)
                     ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
                 )
     assert set(consumers) == importers
+
+
+@pytest.fixture
+def step5_dense(monkeypatch):
+    import importlib
+    from functools import wraps
+    from types import MethodType, ModuleType
+
+    from vllm_sail.patch.utils import PATCH_MARKER, patch
+
+    model = ModuleType("vllm.models.step5.nvidia.model")
+    mtp = ModuleType("vllm.models.step5.nvidia.mtp")
+
+    class QKV:
+        def forward(self, hidden_states):
+            return "old-qkv"
+
+    class Index:
+        def forward(self, input_):
+            return "old-index"
+
+    class Linear:
+        def __init__(self):
+            self.weight = object()
+            self.bias = None
+
+        def forward(self, input):
+            return "old-linear"
+
+    class MTP:
+        def __init__(self, vllm_config, prefix):
+            self.eh_proj = Linear()
+            self.saved_weight = self.eh_proj.weight
+            self.config = vllm_config
+            self.prefix = prefix
+
+    model.Step5FusedQKVIndexerLinear = QKV
+    model.Step5SparseIndexerIndexTPLinear = Index
+    mtp.Step5MultiTokenPredictorLayer = MTP
+    monkeypatch.setitem(__import__("sys").modules, model.__name__, model)
+    monkeypatch.setitem(__import__("sys").modules, mtp.__name__, mtp)
+    monkeypatch.setattr("vllm_sail.patch.utils.PATCH_REGISTRY", [])
+    calls = []
+    output = SimpleNamespace()
+
+    class Matrix:
+        def __getitem__(self, key):
+            assert key[0] is Ellipsis
+            return key[1].start, key[1].stop
+
+    output.matrix = Matrix()
+
+    def gemm(layer, x, weight, bias=None):
+        calls.append((layer, x, weight, bias))
+        return output.matrix
+
+    namespace = dict(
+        importlib=importlib,
+        MethodType=MethodType,
+        wraps=wraps,
+        patch=patch,
+        PATCH_MARKER=PATCH_MARKER,
+        current_platform=SimpleNamespace(is_ppu=lambda: True),
+        ppu_unquantized_gemm=gemm,
+        _STEP5_META=dict(
+            reason="Step5 BF16 dispatch",
+            remove_when="Step5 uses unquantized GEMM dispatch",
+        ),
+    )
+    for name in (
+        "_step5_qkv_forward",
+        "_step5_index_forward",
+        "_step5_eh_forward",
+        "_step5_mtp_init",
+        "install_step5_dense",
+    ):
+        function("vllm_sail/patch/enhancement/dense.py", name, namespace)
+    return SimpleNamespace(
+        model=model,
+        mtp=mtp,
+        namespace=namespace,
+        calls=calls,
+        output=output,
+        Linear=Linear,
+    )
+
+
+def test_step5_special_forwards_reach_dense_dispatch_preserving_results(step5_dense):
+    from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY
+
+    p = step5_dense
+    original = p.model.Step5FusedQKVIndexerLinear.forward
+    p.namespace["install_step5_dense"]()
+    replacement = p.model.Step5FusedQKVIndexerLinear.forward
+    assert (
+        getattr(replacement, PATCH_MARKER)[
+            p.model.__name__ + ".Step5FusedQKVIndexerLinear.forward"
+        ]
+        is original
+    )
+    count = len(PATCH_REGISTRY)
+    p.namespace["install_step5_dense"]()
+    assert p.model.Step5FusedQKVIndexerLinear.forward is replacement
+    assert len(PATCH_REGISTRY) == count
+    q = p.model.Step5FusedQKVIndexerLinear()
+    q.weight, q.qkv_size = object(), 10
+    x = object()
+    assert q.forward(hidden_states=x) == ((None, 10), (10, None))
+    i = p.model.Step5SparseIndexerIndexTPLinear()
+    i.weight = object()
+    assert i.forward(input_=x) == (p.output.matrix, None)
+    assert p.calls == [(q, x, q.weight, None), (i, x, i.weight, None)]
+
+
+def test_step5_mtp_binding_is_local_and_preserves_original_parameters(step5_dense):
+    p = step5_dense
+    p.namespace["install_step5_dense"]()
+    config = object()
+    m = p.mtp.Step5MultiTokenPredictorLayer(vllm_config=config, prefix="draft.92")
+    assert m.config is config and m.prefix == "draft.92"
+    assert m.eh_proj.weight is m.saved_weight
+    x = object()
+    assert m.eh_proj.forward(input=x) is p.output.matrix
+    assert p.calls[-1] == (m.eh_proj, x, m.saved_weight, None)
+    assert p.Linear().forward(x) == "old-linear"
+
+
+def test_step5_non_ppu_mtp_instance_keeps_original_forward(step5_dense):
+    p = step5_dense
+    p.namespace["current_platform"].is_ppu = lambda: False
+    p.namespace["install_step5_dense"]()
+    m = p.mtp.Step5MultiTokenPredictorLayer(None, "")
+    assert m.eh_proj.forward(None) == "old-linear"
+    assert not p.calls
+
+
+def test_step5_missing_module_or_class_is_optional_but_dependency_errors_raise(
+    step5_dense, monkeypatch
+):
+    p = step5_dense
+    real_import = p.namespace["importlib"].import_module
+
+    def missing(name):
+        if name == p.model.__name__:
+            raise ModuleNotFoundError("missing", name="vllm.models.step5")
+        return real_import(name)
+
+    monkeypatch.setattr(p.namespace["importlib"], "import_module", missing)
+    del p.mtp.Step5MultiTokenPredictorLayer
+    p.namespace["install_step5_dense"]()
+    assert p.model.Step5FusedQKVIndexerLinear().forward(None) == "old-qkv"
+
+    def dependency(name):
+        raise ModuleNotFoundError("broken dependency", name="required_dependency")
+
+    monkeypatch.setattr(p.namespace["importlib"], "import_module", dependency)
+    with pytest.raises(ModuleNotFoundError, match="broken dependency"):
+        p.namespace["install_step5_dense"]()

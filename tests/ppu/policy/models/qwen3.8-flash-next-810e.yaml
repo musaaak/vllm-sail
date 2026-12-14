@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: Qwen/Qwen3.8-Flash-Next
-recipe: tests/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml
+recipe: recipes/models/Qwen/Qwen3.8-Flash-Next.yaml
 hardware: zhenwu_810e
 variant: bf16_810e
 accuracy_gate:

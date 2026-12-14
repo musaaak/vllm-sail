@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: deepseek-ai/DeepSeek-V4-Flash
-recipe: tests/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml
+recipe: recipes/models/deepseek-ai/DeepSeek-V4-Flash.yaml
 hardware: zhenwu_810e
 variant: w8a8_int8
 accuracy_gate:

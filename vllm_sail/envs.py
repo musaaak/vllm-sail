@@ -50,6 +50,11 @@ if TYPE_CHECKING:
     VLLM_SAIL_FORCE_MOE_WNA16_CUDA: bool = False
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
+    VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP: bool = True
+    VLLM_SAIL_STEP5_TP_DENSE_FFN: bool = False
+    VLLM_SAIL_MEGA_MOE_ULTRA_EP: bool = False
+    VLLM_SAIL_MEGA_MOE_ULTRA_EP_MIN_TOKENS: int = 256
+    VLLM_SAIL_MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS: int = 2
     VLLM_SAIL_DISABLE_MEGA_MHC: bool = False
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
@@ -57,10 +62,19 @@ if TYPE_CHECKING:
     VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "paged"
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
     VLLM_SAIL_QSA_KERNEL: str = "auto"
-    VLLM_SAIL_STEP5_DSA_SCORES: bool = False
+    VLLM_SAIL_STEP5_DSA_SCORES: str = "v0"
+    VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES: int = 1 << 30
     VLLM_SAIL_STEP5_DSA_SCORE_DECODE: str = "v0"
-    VLLM_SAIL_STEP5_JOINT_PREPARE: bool = False
+    VLLM_SAIL_STEP5_JOINT_PREPARE: bool = True
+    VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV: bool = True
+    VLLM_SAIL_STEP5_FUSED_ROUTER: bool = True
+    VLLM_SAIL_STEP5_FUSED_SWA_DECODE: bool = True
+    VLLM_SAIL_STEP5_INDEXER_PER_TOKEN: bool = True
+    VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS: int = 0
+    VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE: int = 0
+    VLLM_SAIL_STEP5_DSA_PREFILL_FP8: bool = False
     VLLM_SAIL_STEP5_DSA_SELECTOR_PPU: bool = False
+    VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT: bool = True
     VLLM_SAIL_STEP5_DSA_PREFILL_PPU: bool = False
     VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND: str = "flashinfer"
     VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION: bool = False
@@ -71,10 +85,12 @@ if TYPE_CHECKING:
     VLLM_SAIL_NVTX_PROFILE: bool = False
     VLLM_SAIL_NVTX_DUMP_DICT: bool = False
     VLLM_SAIL_NVTX_DUMP_TOPK: bool = False
+    VLLM_SAIL_NVTX_DUMP_TOPK_DIR: str = ""
     VLLM_SAIL_NVTX_VFA_DUMP_SEQLEN: bool = False
     VLLM_SAIL_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_SAIL_PPU_KV_MXFP8: bool = False
     VLLM_SAIL_PPU_KV_NVFP4: bool = False
+    VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: int = 0
     VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT: str | None = None
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
@@ -98,16 +114,27 @@ if TYPE_CHECKING:
     VLLM_PPU_USE_TRITON_INT8_QUANT: bool = True
     VLLM_PPU_FP8_LOAD_POLICY: str | None = None
     VLLM_PPU_ENABLE_FP8_TO_INT8: bool = False
-    VLLM_PPU_STEP5_DSA_SCORES: bool = False
+    VLLM_PPU_STEP5_DSA_SCORES: str = "v0"
+    VLLM_PPU_STEP5_DSA_SCORE_MAX_BYTES: int = 1 << 30
     VLLM_PPU_STEP5_DSA_SCORE_DECODE: str = "v0"
-    VLLM_PPU_STEP5_JOINT_PREPARE: bool = False
+    VLLM_PPU_STEP5_JOINT_PREPARE: bool = True
+    VLLM_PPU_STEP5_QKNORM_ROPE_CACHEKV: bool = True
+    VLLM_PPU_STEP5_FUSED_ROUTER: bool = True
+    VLLM_PPU_STEP5_FUSED_SWA_DECODE: bool = True
+    VLLM_PPU_STEP5_TP_DENSE_FFN: bool = False
+    VLLM_PPU_STEP5_INDEXER_PER_TOKEN: bool = True
+    VLLM_PPU_STEP5_STATIC_REDUNDANT_EXPERTS: int = 0
+    VLLM_PPU_STEP5_DSA_PREFILL_QUERY_TILE: int = 0
+    VLLM_PPU_STEP5_DSA_PREFILL_FP8: bool = False
     VLLM_PPU_STEP5_DSA_SELECTOR_PPU: bool = False
+    VLLM_PPU_STEP5_DSA_SELECTOR_FUSED_SORT: bool = True
     VLLM_PPU_STEP5_DSA_PREFILL_PPU: bool = False
     VLLM_PPU_STEP5_DSA_PREFILL_BACKEND: str = "flashinfer"
     VLLM_PPU_STEP5_DSA_PREFILL_BATCH_ATTENTION: bool = False
     VLLM_PPU_NVTX_PROFILE: bool = False
     VLLM_PPU_NVTX_DUMP_DICT: bool = False
     VLLM_PPU_NVTX_DUMP_TOPK: bool = False
+    VLLM_PPU_NVTX_DUMP_TOPK_DIR: str = ""
     VLLM_PPU_NVTX_VFA_DUMP_SEQLEN: bool = False
     VLLM_PPU_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_PPU_PPU_KV_MXFP8: bool = False
@@ -126,6 +153,8 @@ KPOOL_DECODE_LOGITS_BACKENDS = ("non_paged", "paged")
 QSA_KERNELS = ("auto", "cuda", "triton")
 MEGA_MOE_MMA_TYPES = ("fp4xfp4", "fp8xfp4", "bf16xfp4", "int8xint8")
 STEP5_PREFILL_BACKENDS = ("flashinfer", "native")
+STEP5_DSA_SCORE_MODES = ("v0", "v1", "v2", "v3")
+STEP5_DSA_SCORE_DECODE_MODES = ("v0", "v1", "v2")
 
 
 def _env_names(name: str) -> tuple[str, ...]:
@@ -181,12 +210,6 @@ def _default_on_m890_plus() -> Callable[[], bool]:
     return _get
 
 
-def _step5_resident_scores_enabled() -> bool:
-    _, raw = _read_env("VLLM_SAIL_STEP5_DSA_SCORES")
-    value = raw.strip().lower() if raw is not None else ""
-    return value == "v1" or value in _TRUTHY
-
-
 def _int(name: str, default: int) -> Callable[[], int]:
     """Read an integer env var, falling back to aliases only when unset."""
 
@@ -205,7 +228,10 @@ def _int(name: str, default: int) -> Callable[[], int]:
 
 
 def _choice(
-    name: str, default: str | None, choices: tuple[str, ...]
+    name: str,
+    default: str | None,
+    choices: tuple[str, ...],
+    value_aliases: dict[str, str] | None = None,
 ) -> Callable[[], str | None]:
     """Read a string env var constrained to ``choices`` (case-insensitive)."""
 
@@ -214,11 +240,27 @@ def _choice(
         if raw is None or raw.strip() == "":
             return default
         value = raw.strip().lower()
+        if value_aliases is not None:
+            value = value_aliases.get(value, value)
         if value not in choices:
             raise ValueError(
                 f"Invalid value {raw!r} for {source}. Expected one of "
                 f"{', '.join(choices)}."
             )
+        return value
+
+    return _get
+
+
+def _nonnegative_int(name: str, default: int) -> Callable[[], int]:
+    """Read a lazy score-output budget; zero explicitly disables consolidation."""
+    getter = _int(name, default)
+
+    def _get() -> int:
+        value = getter()
+        if value < 0:
+            source, _ = _read_env(name)
+            raise ValueError(f"{source} must be nonnegative, got {value}.")
         return value
 
     return _get
@@ -336,6 +378,7 @@ def _choice_spec(
     choices: tuple[str, ...],
     description: str,
     extra_aliases: tuple[str, ...] = (),
+    value_aliases: dict[str, str] | None = None,
 ) -> EnvSpec:
     return EnvSpec(
         name=name,
@@ -343,7 +386,7 @@ def _choice_spec(
         kind="choice",
         default=default,
         description=description,
-        getter=_choice(name, default, choices),
+        getter=_choice(name, default, choices, value_aliases),
         choices=choices,
         extra_aliases=extra_aliases,
     )
@@ -552,6 +595,19 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "event-based fallback (shared upstream name)."
         ),
     ),
+    EnvSpec(
+        name="VLLM_SAIL_DEEPEP_LL_MAX_TOKENS",
+        section="Backend selection",
+        kind="int",
+        default=0,
+        description=(
+            "Per-rank DeepEP low-latency token capacity; `0` sizes the RDMA "
+            "buffer and batched expert workspaces by `max_num_batched_tokens`, "
+            "a positive value caps both and splits larger MoE batches into "
+            "collective chunks."
+        ),
+        getter=_int("VLLM_SAIL_DEEPEP_LL_MAX_TOKENS", 0),
+    ),
     # -- DeepSeek V4.1 -----------------------------------------------------
     _choice_spec(
         "VLLM_SAIL_MEGA_MOE_MMA_TYPE",
@@ -697,26 +753,134 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         ),
     ),
     # -- Step-5 DSA --------------------------------------------------------
-    # Route the Step5 DSA indexer scoring kernel to the resident-block Triton
-    # implementation in vllm_sail/models/step5/ops/. Read on every call. Off by
-    # default: upstream's kernel stays the reference until validated per model.
-    EnvSpec(
-        name="VLLM_SAIL_STEP5_DSA_SCORES",
+    _bool_spec(
+        "VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV",
         section="Step-5 DSA",
-        kind="bool",
+        default=True,
+        description="Fuse QK norm, RoPE and KV cache writes on supported Step-5 inputs.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_STEP5_FUSED_ROUTER",
+        section="Step-5 DSA",
+        default=True,
+        description="Fuse the router reduction and TopK on supported M890 MegaMoE inputs.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_STEP5_FUSED_SWA_DECODE",
+        section="Step-5 DSA",
+        default=True,
+        description=(
+            "Run the upstream Triton gated SWA decode kernel on M890 instead of "
+            "FlashAttention plus a separate gate."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_STEP5_INDEXER_PER_TOKEN",
+        section="Step-5 DSA",
+        default=True,
+        description="Use per-token norm and RoPE for supported large M890 indexer batches.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP",
+        section="Step-5 DSA",
+        default=True,
+        description="Overlap shared and routed experts for eligible sequence-parallel batches.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_STEP5_TP_DENSE_FFN",
+        section="Step-5 DSA",
         default=False,
         description=(
-            "Opt into the resident-block Triton indexer scoring kernel on "
-            "Zhenwu M890 (capability 8.9). The v0.34 spelling `v1` also enables "
-            "resident scoring."
+            "Build sequence-parallel Step5 dense FFN weights for the tensor-parallel "
+            "layout instead of replicating them on every rank."
         ),
-        getter=_step5_resident_scores_enabled,
+    ),
+    # Read as an int so callers compare against 0; only 0 (off) and 32 are valid.
+    EnvSpec(
+        name="VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS",
+        section="Step-5 DSA",
+        kind="choice",
+        default=0,
+        choices=("0", "32"),
+        description=(
+            "Number of statically replicated Step5 routed experts (`32` requires "
+            "the 352-expert MXFP4 model on TP4/DP16 with EP and no EPLB); `0` "
+            "keeps dynamic routing."
+        ),
+        getter=lambda: int(
+            _choice("VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS", "0", ("0", "32"))()
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_MEGA_MOE_ULTRA_EP",
+        section="Step-5 DSA",
+        default=False,
+        description="Enable optional UltraEP expert replicas for eligible MXFP4 prefill.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_STEP5_DSA_PREFILL_FP8",
+        section="Step-5 DSA",
+        default=False,
+        extra_aliases=("VLLM_STEP5_DSA_PREFILL_FP8",),
+        description="Enable FP8 sparse attention and its KV preparation on supported native prefill inputs.",
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_MEGA_MOE_ULTRA_EP_MIN_TOKENS",
+        section="Step-5 DSA",
+        kind="int",
+        default=256,
+        description="Minimum local tokens for UltraEP; it must exceed the largest local capture size when CUDA graphs are enabled.",
+        getter=_int("VLLM_SAIL_MEGA_MOE_ULTRA_EP_MIN_TOKENS", 256),
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS",
+        section="Step-5 DSA",
+        kind="int",
+        default=2,
+        description="Number of UltraEP replica experts per EP rank.",
+        getter=_int("VLLM_SAIL_MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS", 2),
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE",
+        section="Step-5 DSA",
+        kind="int",
+        default=0,
+        description="Native BF16 prefill query tile: 0 selects automatically; 1, 2, 4 or 8 override it.",
+        getter=_int("VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE", 0),
+    ),
+    # Prefill: v0 keeps upstream, v1 uses resident, v2 prefers compact, and v3
+    # forces chunks with grouped H4 enabled. Read on every call.
+    _choice_spec(
+        "VLLM_SAIL_STEP5_DSA_SCORES",
+        section="Step-5 DSA",
+        default="v0",
+        choices=STEP5_DSA_SCORE_MODES,
+        value_aliases={"0": "v0", "1": "v1"},
+        description=(
+            "Select the Step-5 M890 prefill indexer scorer: upstream (`v0`), "
+            "resident (`v1`), compact (`v2`), or forced chunks with grouped "
+            "H4 (`v3`). Legacy values `0` (`v0`) and `1` (`v1`) remain supported."
+        ),
+    ),
+    # Only scores are bounded, not total temporary memory. Zero keeps chunks.
+    EnvSpec(
+        name="VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES",
+        section="Step-5 DSA",
+        kind="int",
+        default=1 << 30,
+        default_display="`1073741824` (`1 << 30`)",
+        description=(
+            "Budget for the consolidated Step-5 prefill score output; `0` "
+            "keeps the chunked plan. Only scores are bounded, not total "
+            "temporary memory."
+        ),
+        getter=_nonnegative_int("VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES", 1 << 30),
     ),
     _choice_spec(
         "VLLM_SAIL_STEP5_DSA_SCORE_DECODE",
         section="Step-5 DSA",
         default="v0",
-        choices=("v0", "v1", "v2"),
+        choices=STEP5_DSA_SCORE_DECODE_MODES,
         description=(
             "Select the Step-5 M890 direct decode scorer: baseline (`v0`), "
             "resident (`v1`), or guarded MTP (`v2`)."
@@ -725,7 +889,7 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
     _bool_spec(
         "VLLM_SAIL_STEP5_JOINT_PREPARE",
         section="Step-5 DSA",
-        default=False,
+        default=True,
         description="Use the tuned joint-prepare launch for Step-5 TP4 MTP on M890.",
     ),
     _bool_spec(
@@ -734,6 +898,15 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         default=False,
         description=(
             "Opt into the native HGGC FP32 radix region selector (`0 < topk <= 1024`)."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT",
+        section="Step-5 DSA",
+        default=True,
+        description=(
+            "With the native DSA selector, emit the stable ascending region "
+            "selection from the fused epilogue on decode-shaped rows."
         ),
     ),
     # Defaults to FlashInfer; native opts into the new prefill/decode and old
@@ -866,6 +1039,18 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="Profiling",
         default=False,
         description="Include top-k details in NVTX labels.",
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_NVTX_DUMP_TOPK_DIR",
+        section="Profiling",
+        kind="str",
+        default="",
+        description=(
+            "Save Step-5 selector and attention input CPU snapshots as `.pt` "
+            "files in this directory and name them in NVTX labels; empty means "
+            "print only."
+        ),
+        getter=lambda: _read_env("VLLM_SAIL_NVTX_DUMP_TOPK_DIR")[1] or "",
     ),
     _bool_spec(
         "VLLM_SAIL_NVTX_VFA_DUMP_SEQLEN",

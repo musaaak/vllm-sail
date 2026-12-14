@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: moonshotai/Kimi-K2.6
-recipe: tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml
+recipe: recipes/models/moonshotai/Kimi-K2.6.yaml
 hardware: zhenwu_m890
 accuracy_gate:
   method: golden_band

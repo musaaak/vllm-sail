@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: moonshotai/Kimi-K2.6
-recipe: tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml
+recipe: recipes/models/moonshotai/Kimi-K2.6.yaml
 hardware: zhenwu_810e
 variant: w4a8_int8
 accuracy_gate:

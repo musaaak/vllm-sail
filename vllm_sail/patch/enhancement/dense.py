@@ -9,7 +9,10 @@ explicit opt-in (``VLLM_SAIL_DENSE_BF16_DEEPGEMM``) on 810E.
 
 from __future__ import annotations
 
+import importlib
 import sys
+from functools import wraps
+from types import MethodType
 
 import torch
 from vllm.logger import init_logger
@@ -149,3 +152,79 @@ for _name in _LOW_LATENCY_CONSUMERS:
         is _original_low_latency_linear
     ):
         patch(_name, "low_latency_linear", **_LOW_LATENCY_META)(low_latency_linear)
+
+
+_STEP5_META = dict(
+    reason="Step5 custom BF16 projections bypass unquantized GEMM dispatch.",
+    remove_when="Step5 QKV/indexer and MTP eh_proj use unquantized GEMM dispatch.",
+)
+
+
+def _step5_qkv_forward(self, hidden_states):
+    # PPU MODIFICATION: begin
+    combined = ppu_unquantized_gemm(self, hidden_states, self.weight)
+    # PPU MODIFICATION: end
+    return combined[..., : self.qkv_size], combined[..., self.qkv_size :]
+
+
+def _step5_index_forward(self, input_):
+    return ppu_unquantized_gemm(self, input_, self.weight), None
+
+
+def _step5_eh_forward(self, input):
+    return ppu_unquantized_gemm(self, input, self.weight, self.bias)
+
+
+def _step5_mtp_init(original):
+    @wraps(original)
+    def __init__(self, vllm_config, prefix):
+        original(self, vllm_config=vllm_config, prefix=prefix)
+        if current_platform.is_ppu():
+            self.eh_proj.forward = MethodType(_step5_eh_forward, self.eh_proj)
+
+    __init__._sail_step5_dense_eh = True
+    return __init__
+
+
+def install_step5_dense():
+    for module_name, targets in (
+        (
+            "vllm.models.step5.nvidia.model",
+            (
+                ("Step5FusedQKVIndexerLinear.forward", _step5_qkv_forward),
+                ("Step5SparseIndexerIndexTPLinear.forward", _step5_index_forward),
+            ),
+        ),
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name and (
+                module_name == exc.name or module_name.startswith(exc.name + ".")
+            ):
+                continue
+            raise
+        for target, replacement in targets:
+            cls_name, attribute = target.split(".")
+            cls = getattr(module, cls_name, None)
+            if cls is not None and getattr(cls, attribute) is not replacement:
+                patch(module_name, target, **_STEP5_META)(replacement)
+    mtp_name = "vllm.models.step5.nvidia.mtp"
+    try:
+        mtp = importlib.import_module(mtp_name)
+    except ModuleNotFoundError as exc:
+        if exc.name and (mtp_name == exc.name or mtp_name.startswith(exc.name + ".")):
+            return
+        raise
+    cls = getattr(mtp, "Step5MultiTokenPredictorLayer", None)
+    if cls is None or getattr(cls.__init__, "_sail_step5_dense_eh", False):
+        return
+    replacement = _step5_mtp_init(cls.__init__)
+    patch(
+        "vllm.models.step5.nvidia.mtp",
+        "Step5MultiTokenPredictorLayer.__init__",
+        **_STEP5_META,
+    )(replacement)
+
+
+install_step5_dense()
