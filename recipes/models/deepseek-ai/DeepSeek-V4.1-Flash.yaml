@@ -230,6 +230,125 @@ presets:
       --case, "verify_bs32_ctx128k=32*6@131078:5",
       --output-json, forward.json
     ]
+  # DEP shapes are per rank. Case names use the total across all eight ranks.
+  DEP_prefill_only: &dep_prefill_only
+    hardware: zhenwu_m890
+    select: *perf_target
+    remove_args:
+      - --tensor-parallel-size
+    json_args:
+      --engram-config:
+        dp_shared_memory: false
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --max-model-len=2048
+      - --max-num-batched-tokens=1024
+      - --max-num-seqs=4
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "prefill_bs8_q1024=1024",
+      --case, "prefill_bs16_q512=2*512",
+      --case, "prefill_bs32_q256=4*256",
+      --output-json, forward.json
+    ]
+  DEP_decode_only: &dep_decode_only
+    <<: *dep_prefill_only
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --max-model-len=132224
+      - --max-num-batched-tokens=256
+      - --max-num-seqs=16
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "decode_bs8_ctx32k=1@32769",
+      --case, "decode_bs32_ctx32k=4*1@32769",
+      --case, "decode_bs128_ctx32k=16*1@32769",
+      --case, "decode_bs8_ctx128k=1@131073",
+      --case, "decode_bs32_ctx128k=4*1@131073",
+      --case, "decode_bs128_ctx128k=16*1@131073",
+      --output-json, forward.json
+    ]
+  DEP_mixed:
+    <<: *dep_prefill_only
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --max-model-len=132224
+      - --max-num-batched-tokens=1024
+      - --max-num-seqs=17
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "mixed_bs8_ctx32k=512,1@32769",
+      --case, "mixed_bs32_ctx32k=512,4*1@32769",
+      --case, "mixed_bs128_ctx32k=512,16*1@32769",
+      --case, "mixed_bs8_ctx128k=512,1@131073",
+      --case, "mixed_bs32_ctx128k=512,4*1@131073",
+      --case, "mixed_bs128_ctx128k=512,16*1@131073",
+      --output-json, forward.json
+    ]
+  DEP_cached: &dep_cached
+    <<: *dep_prefill_only
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --max-model-len=132224
+      - --max-num-batched-tokens=1024
+      - --max-num-seqs=1
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "cached_bs8_ctx32k=512@33280",
+      --case, "cached_bs8_ctx128k=512@131584",
+      --output-json, forward.json
+    ]
+  DEP_chunked:
+    <<: *dep_cached
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "chunked_bs8_ctx32k=512@33280c",
+      --case, "chunked_bs8_ctx128k=512@131584c",
+      --output-json, forward.json
+    ]
+  DEP_verify:
+    <<: *dep_decode_only
+    select: *perf_verify
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --exclude-drafter, --iters, "20", --samples, "5",
+      --case, "verify_bs8_ctx32k=6@32774:5",
+      --case, "verify_bs32_ctx32k=4*6@32774:5",
+      --case, "verify_bs128_ctx32k=16*6@32774:5",
+      --case, "verify_bs8_ctx128k=6@131078:5",
+      --case, "verify_bs32_ctx128k=4*6@131078:5",
+      --case, "verify_bs128_ctx128k=16*6@131078:5",
+      --output-json, forward.json
+    ]
   decode:
     remove_args:
       - --tensor-parallel-size

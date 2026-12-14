@@ -252,9 +252,9 @@ enabling the default-branch cron fan-out.
 
 In the **PPU accuracy nightly** Action, set `models` to
 `light_perf:<policy-slug>` and build wheels from the selected ref. Use
-`light_perf:deepseek-v4.1-flash` to run the DeepSeek-V4.1-Flash TP8
-cases on eight M890 devices. The same selector accepts policies with multiple
-[Light Perf presets](tests/ppu/AUTHORING.md#light-perf).
+`light_perf:deepseek-v4.1-flash` to run the DeepSeek-V4.1-Flash TP8 and DP8+EP
+cases on eight M890 devices. See [Adding a Light Perf model](tests/ppu/LIGHT_PERF.md)
+for the scenario matrix and instructions for adding a model.
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its

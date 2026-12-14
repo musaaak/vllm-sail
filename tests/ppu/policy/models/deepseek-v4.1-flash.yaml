@@ -17,6 +17,12 @@ tiers:
       - TP_cached
       - TP_chunked
       - TP_verify
+      - DEP_prefill_only
+      - DEP_decode_only
+      - DEP_mixed
+      - DEP_cached
+      - DEP_chunked
+      - DEP_verify
   fast_sanity:
     dummy_weights: true
     # Segmented 40-layer stack (20 encoder + 20 decoder): `auto` infers full layers via `deepseek_v41`.

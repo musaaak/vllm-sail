@@ -106,9 +106,20 @@ def test_tp_prefill_reference(presets):
     )
 
 
-def test_tp_contexts(presets):
-    assert list(presets) == [f"TP_{scenario}" for scenario in SCENARIOS]
+def test_v41_contexts(presets):
+    assert list(presets) == [
+        f"{mode}_{scenario}" for mode in ("TP", "DEP") for scenario in SCENARIOS
+    ]
     _check_shapes(presets, "TP", 1, [1, 8, 32], 2048, 1024)
+    _check_shapes(presets, "DEP", 8, [1, 4, 16], 512, 512)
+
+
+def test_dep_equal_work_prefill(presets):
+    assert presets["DEP_prefill_only"] == {
+        "prefill_bs8_q1024": "1024",
+        "prefill_bs16_q512": "2*512",
+        "prefill_bs32_q256": "4*256",
+    }
 
 
 def _check_shapes(presets, topology, dp, batches, prompt, suffix):

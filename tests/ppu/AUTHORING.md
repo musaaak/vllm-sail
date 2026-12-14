@@ -109,6 +109,9 @@ slot—empty or no-op placeholder declarations are rejected by validation.
 
 ### Light Perf
 
+See [Adding a Light Perf model](LIGHT_PERF.md) for the DeepSeek-V4.1-Flash
+example, capacity checks and baseline promotion.
+
 Use flat preset names with a `TP_` or `DEP_` prefix and a scenario from
 `prefill_only`, `decode_only`, `mixed`, `cached`, `chunked` or `verify`.
 Declare the ordered list in `tiers.light_perf.presets` on the model policy.

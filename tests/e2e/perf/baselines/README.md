@@ -1,6 +1,11 @@
 # Performance baselines
 
-Per-chip performance baselines for the regression suites in `tests/e2e/perf`.
+This directory holds per-chip performance baselines. Recipe Light Perf uses
+one reviewed `<policy>-<preset>-light-perf.json` file per scenario, a 5% latency
+gate and a 15% CV limit. A missing baseline fails regular Nightly. Follow the
+[Light Perf guide](../../../ppu/LIGHT_PERF.md) for that workflow.
+
+The sections below cover the kernel and model suites in `tests/e2e/perf`.
 
 ## Layout
 
@@ -19,11 +24,10 @@ One JSON document holds every metric of that suite for that chip; see
 `tests/e2e/perf/_baseline_store.py` for the authoritative schema
 (`SCHEMA_VERSION = 1`).
 
-## Why this directory ships empty
+## Generated kernel and model baselines
 
 Baseline numbers are only meaningful when captured on the real PPU hardware the
-CI lane runs on, so **no `*.json` is committed here**. `.gitkeep` keeps the
-directory in the tree; the JSON files are produced by the first CI run on
+CI lane runs on. The JSON files are produced by the first CI run on
 each chip and promoted by a human (see below). A `.gitignore` next to them
 enforces that: a generated baseline never shows up as an uncommitted change and
 can never be swept into a commit by `git add -A`.
