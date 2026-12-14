@@ -8,7 +8,8 @@
   <a href="docs/README.md">Documentation</a> |
   <a href="docs/getting_started/installation.md">Installation</a> |
   <a href="docs/user_guide/supported_features.md">Supported Features</a> |
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="CONTRIBUTING.md">Contributing</a> |
+  <a href="https://vllm-dev.slack.com/archives/C0C8W8XLWRK">Slack #sig-sail</a>
 </p>
 
 ## Overview
@@ -116,6 +117,11 @@ offline inference and model configuration.
 Contributions are welcome: report a reproducible issue, improve documentation,
 add a test, tune a PPU workload or implement a kernel. Many development tasks
 can be done without PPU hardware.
+
+Join the [vLLM Slack](https://slack.vllm.ai) and visit
+[#sig-sail](https://vllm-dev.slack.com/archives/C0C8W8XLWRK) to ask
+development questions, discuss designs and coordinate contributions with
+vLLM SAIL maintainers and other developers.
 
 Start with [CONTRIBUTING.md](CONTRIBUTING.md) for the development environment,
 test commands and pull request workflow. Use this repository's Issues to discuss
