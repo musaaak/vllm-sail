@@ -283,6 +283,16 @@ def _backend_incompatibility_reason(
             may_have_bias,
             allow_tile_padding,
         )
+    from vllm_sail.utils.deep_gemm import dg_has_renamed_entries, is_ppu_17
+
+    if is_ppu_17() and dg_has_renamed_entries():
+        # Unified-line W4A16 grouped entries are arch8-only (arch9 hits
+        # DG_HOST_UNREACHABLE). Fail closed on PPU 1.7 + renamed package so
+        # the oracle falls back to a portable backend (Marlin/Triton).
+        return (
+            "PPU W4A16 DeepGEMM entries are arch8-only on the unified "
+            "DeepGEMM line; PPU 1.7 is not supported yet"
+        )
     from compressed_tensors.quantization import QuantizationArgs
     from vllm import envs
     from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig

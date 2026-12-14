@@ -294,9 +294,21 @@ def install() -> None:
 
         if quant_dtype == "mxfp4" and current_platform.is_ppu():
             from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (  # noqa: E501
+                ScaleFormat,
                 downcast_to_mxfp4,
             )
+            from vllm_sail.utils.deep_gemm import (
+                dg_has_renamed_entries,
+                is_ppu_17,
+            )
 
+            if is_ppu_17() and dg_has_renamed_entries():
+                # Unified PPU 1.7 line consumes float32 gran-32 activation
+                # scales (decoded from raw E8M0 in the GEMM wrapper); the
+                # uint16 col-major pairs are the legacy-arch format.
+                return downcast_to_mxfp4(
+                    A, axis=1, scale_format=ScaleFormat.UINT8_ROW_MAJOR
+                )
             return downcast_to_mxfp4(A, axis=1)
         return _upstream_quantize_input(
             A,

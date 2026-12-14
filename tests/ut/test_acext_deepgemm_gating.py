@@ -213,6 +213,10 @@ def _should_use_bf16_linear(
             "current_platform": platform,
             "has_deep_gemm": lambda: True,
             "is_ppu_15": lambda: platform.is_device_capability((8, 9)),
+            # The extracted gate gained an is_ppu_17() probe; both test chips
+            # are pre-1.7 generations, so the double returns what the real
+            # predicate gives there (False).
+            "is_ppu_17": lambda: False,
         },
     )
     return bool(fn(x, weight, object() if bias else None))

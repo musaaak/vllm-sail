@@ -50,7 +50,7 @@ __device__ __forceinline__ float warp_sum(float x) {
 }
 template <int Heads, int TG, int Warps, bool Direct, bool SingleRow = false>
 __global__ __launch_bounds__(32 * Warps, Warps == 1 ? 4 : 1) void packed_attention(Decode p) {
-#if __HGGC_ARCH__ >= 150
+#if __HGGC_ARCH__ == 150
   constexpr bool Fast = Warps > 1 || SingleRow;
   static_assert(!SingleRow || (TG == kSingleRowTile && Warps == 1 && !Direct));
   constexpr int NT = TG / 2, Halves = Heads / 8;

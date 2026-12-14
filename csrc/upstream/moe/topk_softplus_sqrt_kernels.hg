@@ -96,7 +96,7 @@ __launch_bounds__(128) __global__
                         token_id >= image_sentinel_lo &&
                         token_id < image_sentinel_lo + 5;
 
-  #if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)
+  #if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE
   hggcGridDependencySynchronize();
   #endif
   int expert = 0;
@@ -182,7 +182,7 @@ __launch_bounds__(128) __global__
     weight_sum += VLLM_SHFL_XOR_SYNC(weight_sum, mask);
   }
 
-  #if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)
+  #if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE
   hggcTriggerProgrammaticLaunchCompletion();
   #endif
   if (lane < 6) {
@@ -210,7 +210,7 @@ void launchDsv4HashTopk(const float* input, float* output, OutIndType* indices,
   config.stream = stream;
   hggcLaunchAttribute attr;
   attr.id = hggcLaunchAttributeProgrammaticStreamSerialization;
-  attr.val.programmaticStreamSerializationAllowed = 1;
+  attr.val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED;
   config.attrs = &attr;
   config.numAttrs = 1;
   const float scale = static_cast<float>(routed_scaling_factor);
@@ -343,7 +343,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
   // Finally, we pull in the data from global mem
   float row_chunk[VPT];
 
-#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))
+#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE
   hggcGridDependencySynchronize();
 #endif
 
@@ -487,7 +487,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         }
       }
     }
-#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))
+#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE
     hggcTriggerProgrammaticLaunchCompletion();
 #endif
     return;
@@ -621,7 +621,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         output[idx] = output[idx] * scale;
       }
     }
-#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))
+#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE
     hggcTriggerProgrammaticLaunchCompletion();
 #endif
   }
@@ -690,7 +690,7 @@ void topkGatingSoftplusSqrtLauncherHelper(
     config.stream = stream;
     hggcLaunchAttribute attrs[1];
     attrs[0].id = hggcLaunchAttributeProgrammaticStreamSerialization;
-    attrs[0].val.programmaticStreamSerializationAllowed = 1;
+    attrs[0].val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED;
     config.numAttrs = 1;
     config.attrs = attrs;
     hggcLaunchKernelEx(&config, kernel, input, finished, output, num_rows,
