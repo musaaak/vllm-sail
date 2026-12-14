@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from functools import partial
 
 import torch
+import triton
 from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
@@ -27,6 +28,7 @@ from vllm.models.inkling2.nvidia.moe import (
 from vllm.models.inkling2.nvidia.ops.moe_sm90 import swiglu
 from vllm.models.inkling2.nvidia.ops.seq_parallel import SeqParallel
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl
 
 from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
     deepgemm_moe_permute,
@@ -53,6 +55,69 @@ def _load_full(param: nn.Parameter, loaded: torch.Tensor) -> None:
             f"{param.shape}/{param.dtype}"
         )
     default_weight_loader(param, loaded)
+
+
+# Fuse the MoE routing-prep glue (valid mask + safe_ids + masked_ids +
+# sorted_gamma scatter) into two Triton kernels, bitwise-identical to the
+# torch chain (integer index math + exact fp32 copy, no reduction reorder).
+# Removes ~9 small elementwise/scatter launches per expert forward.
+@triton.jit
+def _optloop_routing_ids_kernel(
+    Ids,
+    Src2Dst,
+    SafeIds,
+    MaskedIds,
+    numel,
+    NUM_EXPERTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    ids = tl.load(Ids + offs, mask=mask, other=-1)
+    s2d = tl.load(Src2Dst + offs, mask=mask, other=-1)
+    valid = (ids >= 0) & (ids < NUM_EXPERTS) & (s2d >= 0)
+    tl.store(SafeIds + offs, tl.where(valid, ids, 0), mask=mask)
+    tl.store(MaskedIds + offs, tl.where(valid, ids, -1), mask=mask)
+
+
+@triton.jit
+def _optloop_sorted_gamma_kernel(
+    Gammas,
+    MaskedIds,
+    InvPerm,
+    SortedGamma,
+    numel,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    g = tl.load(Gammas + offs, mask=mask, other=0.0)
+    mid = tl.load(MaskedIds + offs, mask=mask, other=-1)
+    pos = tl.load(InvPerm + offs, mask=mask, other=0)
+    tl.store(SortedGamma + pos, tl.where(mid >= 0, g, 0.0), mask=mask)
+
+
+def _optloop_routing_ids(ids, src2dst, num_experts):
+    numel = ids.numel()
+    safe = torch.empty_like(ids)
+    masked = torch.empty_like(ids)
+    BLOCK = min(max(triton.next_power_of_2(numel), 1), 1024)
+    _optloop_routing_ids_kernel[(triton.cdiv(numel, BLOCK),)](
+        ids, src2dst, safe, masked, numel, NUM_EXPERTS=num_experts, BLOCK=BLOCK
+    )
+    return safe, masked
+
+
+def _optloop_sorted_gamma(gammas, masked_ids, inv_perm, rows):
+    numel = gammas.numel()
+    out = torch.empty(rows, dtype=torch.float32, device=gammas.device)
+    BLOCK = min(max(triton.next_power_of_2(numel), 1), 1024)
+    _optloop_sorted_gamma_kernel[(triton.cdiv(numel, BLOCK),)](
+        gammas, masked_ids, inv_perm, out, numel, BLOCK=BLOCK
+    )
+    return out
 
 
 class PPUInkling2Experts(nn.Module):
@@ -239,8 +304,7 @@ class PPUInkling2Experts(nn.Module):
             return x if reduce else (x, src2dst)
         if self.w13_runtime_scale is None or self.w2_runtime_scale is None:
             raise RuntimeError("Inkling2 requires process_weights_after_loading")
-        valid = (ids >= 0) & (ids < self.num_experts) & (src2dst.view_as(ids) >= 0)
-        safe_ids = torch.where(valid, ids, 0)
+        safe_ids, masked_ids = _optloop_routing_ids(ids, src2dst, self.num_experts)
         fp8 = self.weight_format == "fp8"
         w4a4 = not fp8 and self.backend == "w4a4"
         a1, a1_scale = self._quantize(x)
@@ -255,13 +319,7 @@ class PPUInkling2Experts(nn.Module):
             is_channel_wise_quant=fp8,
         )
         rows = a1.shape[0]
-        sorted_gamma = torch.empty(rows, dtype=torch.float32, device=x.device)
-        sorted_gamma.scatter_(
-            0,
-            inv_perm.reshape(-1).to(torch.int64),
-            torch.where(valid.reshape(-1), gammas, 0.0),
-        )
-        sorted_rows = torch.arange(rows, dtype=torch.int32, device=x.device)
+        sorted_gamma = _optloop_sorted_gamma(gammas, masked_ids, inv_perm, rows)
         gate_up = x.new_empty((rows, 2 * self.intermediate_size))
         self._grouped_gemm(
             a1,
@@ -273,7 +331,7 @@ class PPUInkling2Experts(nn.Module):
         )
         del a1, a1_scale
         activated = swiglu(
-            gate_up, sorted_gamma, sorted_rows, self.gate_cap, self.up_cap
+            gate_up, sorted_gamma, expert_ids, self.gate_cap, self.up_cap
         )
         del gate_up
         a2, a2_scale = self._quantize(activated)
@@ -287,13 +345,15 @@ class PPUInkling2Experts(nn.Module):
             expert_ids,
             counts,
         )
-        local_src2dst = torch.where(valid.reshape(-1), inv_perm.reshape(-1), -1)
         if not reduce:
+            local_src2dst = torch.where(
+                masked_ids.reshape(-1) >= 0, inv_perm.reshape(-1), -1
+            )
             return down, local_src2dst
         out = x.new_empty(x.shape)
         deepgemm_unpermute_and_reduce(
             a=down,
-            topk_ids=torch.where(valid, ids, -1),
+            topk_ids=masked_ids,
             topk_weights=torch.ones_like(ids, dtype=torch.float32),
             inv_perm=inv_perm,
             expert_map=None,
