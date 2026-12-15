@@ -111,22 +111,20 @@ jobs:
               if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
               (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
             else
-              apt_prefix=()
-              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
               (
-                cd / &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
-                ) &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
-                )
+                cd /
+                # Ubuntu mirrors require the runner proxy, including on retries.
+                export http_proxy="${http_proxy:-${HTTP_PROXY:-}}"
+                export https_proxy="${https_proxy:-${HTTPS_PROXY:-}}"
+                export no_proxy="${no_proxy:-${NO_PROXY:-}}"
+                apt_get=()
+                if (( EUID != 0 )); then
+                  apt_get=(/usr/bin/sudo -n "--preserve-env=http_proxy,https_proxy,no_proxy")
+                fi
+                apt_get+=(/usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get
+                  -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+                "${apt_get[@]}" update -qq &&
+                  "${apt_get[@]}" install -y --no-install-recommends python3-yaml
               )
             fi
           fi

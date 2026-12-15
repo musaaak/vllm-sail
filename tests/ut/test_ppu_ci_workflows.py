@@ -176,6 +176,27 @@ def _assert_cluster_runner_container(job):
 
 
 @pytest.mark.parametrize(
+    "name,job_id,package",
+    [
+        ("_ppu-recipe-fast-sanity.yaml", "prepare", "python3-yaml"),
+        ("_ppu-recipe-model-sanity.yaml", "prepare", "python3-yaml"),
+        ("ppu-accuracy-nightly.yaml", "select", "python3-yaml"),
+        ("ppu-accuracy-nightly.yaml", "notify-summary", "gh"),
+        ("ppu-build-and-test.yaml", "runtime-image", "python3-yaml"),
+        ("ppu-pr-nightly.yaml", "select", "python3-yaml"),
+        ("recipe-validate.yaml", "validate", "python3-yaml"),
+    ],
+)
+def test_cluster_apt_preserves_proxy_on_update_and_install(name, job_id, package):
+    steps = workflow(name)["jobs"][job_id]["steps"]
+    (script,) = (s["run"] for s in steps if "/usr/bin/apt-get" in s.get("run", ""))
+    assert '/usr/bin/sudo -n "--preserve-env=http_proxy,https_proxy,no_proxy"' in script
+    assert "env -u http_proxy" not in script
+    assert '"${apt_get[@]}" update -qq &&' in script
+    assert '"${apt_get[@]}" install -y --no-install-recommends ' + package in script
+
+
+@pytest.mark.parametrize(
     "name,job_id,ref",
     [
         ("run-ci-command.yml", "command", DEFAULT_BRANCH),
