@@ -231,6 +231,7 @@ presets:
       --output-json, forward.json
     ]
   # DEP shapes are per rank. Case names use the total across all eight ranks.
+  # The five non-speculative DEP scenarios share one engine per rank.
   DEP_prefill_only: &dep_prefill_only
     hardware: zhenwu_m890
     select: *perf_target
@@ -247,9 +248,9 @@ presets:
       - --enable-expert-parallel
       - --all2all-backend
       - deepep_low_latency
-      - --max-model-len=2048
+      - --max-model-len=132224
       - --max-num-batched-tokens=1024
-      - --max-num-seqs=4
+      - --max-num-seqs=17
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
@@ -258,19 +259,8 @@ presets:
       --case, "prefill_bs32_q256=4*256",
       --output-json, forward.json
     ]
-  DEP_decode_only: &dep_decode_only
+  DEP_decode_only:
     <<: *dep_prefill_only
-    args:
-      - --tokenizer-mode
-      - deepseek_v41
-      - --data-parallel-size
-      - "8"
-      - --enable-expert-parallel
-      - --all2all-backend
-      - deepep_low_latency
-      - --max-model-len=132224
-      - --max-num-batched-tokens=256
-      - --max-num-seqs=16
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
@@ -284,17 +274,6 @@ presets:
     ]
   DEP_mixed:
     <<: *dep_prefill_only
-    args:
-      - --tokenizer-mode
-      - deepseek_v41
-      - --data-parallel-size
-      - "8"
-      - --enable-expert-parallel
-      - --all2all-backend
-      - deepep_low_latency
-      - --max-model-len=132224
-      - --max-num-batched-tokens=1024
-      - --max-num-seqs=17
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
@@ -306,8 +285,27 @@ presets:
       --case, "mixed_bs128_ctx128k=512,16*1@131073",
       --output-json, forward.json
     ]
-  DEP_cached: &dep_cached
+  DEP_cached:
     <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "cached_bs8_ctx32k=512@33280",
+      --case, "cached_bs8_ctx128k=512@131584",
+      --output-json, forward.json
+    ]
+  DEP_chunked:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "chunked_bs8_ctx32k=512@33280c",
+      --case, "chunked_bs8_ctx128k=512@131584c",
+      --output-json, forward.json
+    ]
+  DEP_verify:
+    <<: *dep_prefill_only
+    select: *perf_verify
     args:
       - --tokenizer-mode
       - deepseek_v41
@@ -317,27 +315,8 @@ presets:
       - --all2all-backend
       - deepep_low_latency
       - --max-model-len=132224
-      - --max-num-batched-tokens=1024
-      - --max-num-seqs=1
-    command: [
-      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
-      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
-      --case, "cached_bs8_ctx32k=512@33280",
-      --case, "cached_bs8_ctx128k=512@131584",
-      --output-json, forward.json
-    ]
-  DEP_chunked:
-    <<: *dep_cached
-    command: [
-      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
-      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
-      --case, "chunked_bs8_ctx32k=512@33280c",
-      --case, "chunked_bs8_ctx128k=512@131584c",
-      --output-json, forward.json
-    ]
-  DEP_verify:
-    <<: *dep_decode_only
-    select: *perf_verify
+      - --max-num-batched-tokens=256
+      - --max-num-seqs=16
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --exclude-drafter, --iters, "20", --samples, "5",

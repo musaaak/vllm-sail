@@ -1,0 +1,11 @@
+{
+  "metrics": {
+    "cached_bs8_ctx128k": {
+      "median_us": 257888.875
+    },
+    "cached_bs8_ctx32k": {
+      "median_us": 152284.40625
+    }
+  },
+  "schema_version": 1
+}
