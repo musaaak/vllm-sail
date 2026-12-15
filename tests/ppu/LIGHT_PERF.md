@@ -6,7 +6,7 @@ does not measure queueing, HTTP streaming or end-to-end generation.
 
 Start with the [DeepSeek-V4.1-Flash recipe](../../recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml),
 its [policy](policy/models/deepseek-v4.1-flash.yaml) and the
-[generated commands](README.md#lightweight-performance-presets-light_perf).
+[Recipe matrix preview instructions](README.md).
 The recipe owns the engine configuration and the exact shapes. The policy
 selects an ordered list of flat presets in `tiers.light_perf.presets`.
 Scheduled runs discover eligible M890 policies when Recipe CI is enabled.
@@ -73,7 +73,7 @@ python3 scripts/ci/ppu_recipe.py resolve \
   --policy tests/ppu/policy/models/deepseek-v4.1-flash.yaml \
   --tier light_perf --preset DEP_mixed
 python3 scripts/ci/ppu_e2e_select.py --recipes deepseek-v4.1-flash light_perf
-python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md
+python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/recipe-matrix.generated.md
 python3 scripts/ci/ppu_recipe.py render-matrix --check
 python3 scripts/ci/ppu_recipe.py diff --base-ref origin/main
 ```
@@ -120,7 +120,10 @@ both modes. Changing engine limits or grouping can change the medians.
    `commands.json` under `groups` for the actual launches. Compare
    `measurement.json` with the raw `forward.json` under the same
    `presets.<preset>` key. Each case needs the requested shape, eight finite
-   rank results, `target_only`, 100 rank-max timing samples and CV ≤ 0.15.
+   rank results, `target_only`, 100 rank-max timing samples and CV ≤ 35%.
+   Compute CV across all 100 timings as the population standard deviation
+   divided by the mean. The log reports the spread of five group medians
+   separately.
    Use the exact case `median_us`. The samples in JSON are rounded.
 2. Diagnose failures in `forward.log` and `launcher.log`. A device OOM or
    an explicit “needs … KV blocks, but only … exist” error can justify
@@ -139,5 +142,5 @@ both modes. Changing engine limits or grouping can change the medians.
    and paths out of the repository.
 4. Dispatch the same policy with capture disabled. Each complete preset
    must pass with the final engine grouping before promotion. A missing baseline, a
-   case mismatch, OOM, timeout, CV over 15% or median more than 5% above
+   case mismatch, OOM, timeout, CV over 35% or median more than 5% above
    baseline fails the gate. Ordinary Nightly never drops cases automatically.

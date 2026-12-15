@@ -2,7 +2,7 @@
 
 This directory holds per-chip performance baselines. Recipe Light Perf uses
 one reviewed `<policy>-<preset>-light-perf.json` file per scenario, a 5% latency
-gate and a 15% CV limit. A missing baseline fails regular Nightly. Follow the
+gate and a 35% CV limit. A missing baseline fails regular Nightly. Follow the
 [Light Perf guide](../../../ppu/LIGHT_PERF.md) for that workflow.
 
 The sections below cover the kernel and model suites in `tests/e2e/perf`.
