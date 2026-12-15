@@ -6886,7 +6886,11 @@ const api = {
     getRef: async (a) => a.ref === "heads/main" ? { data: { object: { sha: p.liveMain } } } : { data: {} },
     getCommit: async (a) => ({ data: { tree: { sha: "tree-" + a.commit_sha } } }),
     createBlob: async (a) => ({ data: { sha: a.content } }),
-    createTree: async () => ({ data: { sha: "tree" } }),
+    createTree: async ({tree}) => {
+      const policy = tree.find(item => item.path === "scripts/ci/patch_drift_acceptance.json");
+      if (!policy || policy.content !== "[]\\n") throw Error("stale drift policy");
+      return { data: { sha: "tree" } };
+    },
     createCommit: async () => ({ data: { sha: "commit" } }),
     updateRef: async () => { wroteBranch = true; return { data: {} }; },
   },
@@ -6934,6 +6938,22 @@ new AsyncFunction("github", "context", "require", p.script)(
     assert race_out["ok"] is False
     assert race_out["wroteBranch"] is False
     assert "heads/main advanced" in race_out["message"]
+    success = subprocess.run(
+        [node_bin, str(writer_driver)],
+        input=json.dumps(
+            {
+                "script": daily_writer_js,
+                "prepSail": "1" * 40,
+                "liveMain": "1" * 40,
+                "meta": {"changed": "true", "sail_base_sha": "1" * 40},
+            }
+        ),
+        cwd=pin_repo,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(success.stdout) == {"ok": True, "wroteBranch": True}
 
 
 def _make_sail_build_root(tmp_path, pin):
@@ -9144,6 +9164,7 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         return subprocess.CompletedProcess(cmd_list, 0, "", "")
 
     def _fake_cpu_fast_check(**kw):
+        assert kw["acceptance_file"] == tmp_path / "reviewed.json"
         check_calls.append(Path(kw["vllm_src"]))
         Path(kw["output_json"]).write_text(
             json.dumps(
@@ -9169,6 +9190,7 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
             sail_wheels_dir=sail_wheels,
             candidate_sha=cand_sha,
             verified_pin_file=pin_file,
+            acceptance_file=tmp_path / "reviewed.json",
             pip_index_url="https://mirrors.example/simple",
             output_json=cli_out,
         )
@@ -9225,6 +9247,48 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         assert rc_fail == 2
         assert not check_calls
         assert _read_json(fail_out)["status"] == "infra_error"
+
+
+@pytest.mark.parametrize("topic", [False, True])
+def test_canary_reads_acceptance_and_pin_from_same_main_commit(
+    tmp_path, canary_jobs, topic
+):
+    check = next(
+        s["run"]
+        for s in canary_jobs["cpu-fast-check"]["steps"]
+        if s.get("id") == "check"
+    )
+    snippet = check[: check.index("control_sha=")].replace(
+        "/tmp/post-merge-cpu", str(tmp_path / "out")
+    )
+    main = tmp_path / "main"
+    _init_git_repo(main)
+    _git(main, "branch", "-M", "main")
+    (main / ".github").mkdir()
+    (main / "scripts/ci").mkdir(parents=True)
+    pin = Path(".github/vllm-main-verified.commit")
+    policy = Path("scripts/ci/patch_drift_acceptance.json")
+    (main / pin).write_text(VERIFIED_PIN)
+    (main / policy).write_text("[]")
+    sha = _commit(main, "verified")
+    checkout = tmp_path / "checkout"
+    _git(tmp_path, "clone", "-q", str(main), str(checkout))
+    (checkout / pin).write_text("b" * 40)
+    (checkout / policy).write_text("unreviewed")
+    if topic:
+        sha = _commit(checkout, "proposed policy")
+    subprocess.run(
+        ["bash", "-c", snippet],
+        cwd=checkout,
+        check=True,
+        env={
+            **os.environ,
+            "GITHUB_SHA": sha,
+            "GITHUB_REF": "refs/heads/topic" if topic else "refs/heads/main",
+        },
+    )
+    assert (tmp_path / "out/verified.commit").read_text() == VERIFIED_PIN
+    assert (tmp_path / "out/acceptance.json").read_text() == "[]"
 
 
 def test_canary_cpu_fast_check_shell_routes_dependency_and_wheel_failures(
@@ -9350,6 +9414,9 @@ raise SystemExit(0)
                     == env_replay["verified_pin_file"]
                 )
             if "cpu-check" in call:
+                assert call[call.index("--acceptance-file") + 1] == str(
+                    cpu_dir / "acceptance.json"
+                )
                 assert (
                     call[call.index("--previous-baseline") + 1]
                     == env_replay["prior_cursor_path"]
@@ -9376,6 +9443,9 @@ raise SystemExit(0)
             assert nested.returncode == 0, nested.stderr
             call = json.loads(rlog.read_text(encoding="utf-8").splitlines()[-1])
             assert "cpu-bisect-probe" in call
+            assert call[call.index("--acceptance-file") + 1] == str(
+                cpu_dir / "acceptance.json"
+            )
             assert call[call.index("--previous-baseline") + 1] == str(prior_cursor)
             assert call[call.index("--candidate-sha") + 1] == "c" * 40
         if mode_name in ("wheel_fail", "stale_mirror_infra"):
@@ -9494,6 +9564,7 @@ def test_cpu_patch_checks_are_independent(
                     {
                         "incremental_drifted": ["vllm.changed"] if drift_rc else [],
                         "known_soft_drifted": ["vllm.known"],
+                        "reviewed_drifted": ["vllm.reviewed"],
                         "opaque_fingerprints": {key: "b" * 64},
                     }
                 )
@@ -9531,6 +9602,7 @@ def test_cpu_patch_checks_are_independent(
     assert checks["patch_contracts"]["status"] == statuses[contract_rc]
     assert checks["patch_drift"]["status"] == statuses[drift_rc]
     assert data["known_soft_drift_count"] == int(drift_rc in (0, 1))
+    assert data["reviewed_drift_count"] == int(drift_rc in (0, 1))
     assert not (tmp_path / "patch-drift-eval.json").exists()
     log = capsys.readouterr().err
     assert "/tmp/private" not in log + result.read_text()
@@ -9560,6 +9632,8 @@ def test_cpu_patch_checks_are_independent(
         assert report["triage"]["stage"] == "patch_contracts"
         assert report["checks"]["patch_drift"]["target_signature"] == "vllm.changed"
         assert report["checks"]["patch_contracts"]["status"] == "fail"
+        assert report["checks"]["reviewed_drift_count"] == 1
+        assert "reviewed drift: " in summary.read_text()
         assert "vllm.changed" in summary.read_text()
         assert "vllm.contract" in summary.read_text()
         assert _read_json(public / "cursor.json")["patch_fingerprints"] == {}
@@ -9627,12 +9701,15 @@ def test_sdk_cpu_check_redacts_tracebacks_and_keeps_pass_schema(
         json.dumps(_record_probe(None, pin_sha, pin=pin_sha)), encoding="utf-8"
     )
 
+    policy_path = tmp_path / "acceptance.json"
+    policy_path.write_text("[]")
     check_sdk = partial(
         post_merge.run_sdk_cpu_fast_check,
         vllm_src=vllm_src,
         sail_root=sail_root,
         verified_pin=pin_sha,
         previous_baseline=prior,
+        acceptance_file=policy_path,
     )
     # 1. Step 1 failure in `run_sdk_cpu_fast_check`: sanitized traceback in stderr & JSON
     fake_reg_py = tmp_path / "fake-reg-py.sh"
@@ -9689,6 +9766,7 @@ exit 1
         f"assert sys.argv[sys.argv.index('--vllm-src') + 1] == {str(vllm_src.resolve())!r}\n"
         "assert '--fetch-missing' in sys.argv\n"
         "assert '--allow-known-soft-drift' in sys.argv\n"
+        f"assert sys.argv[sys.argv.index('--acceptance-file') + 1] == {str(policy_path.resolve())!r}\n"
         "cursor = json.loads(Path(sys.argv[sys.argv.index('--previous-baseline') + 1]).read_text())\n"
         f"assert cursor['last_cpu_green_sha'] == {pin_sha!r}\n"
         "assert cursor['last_probe_record']['cpu_status'] == 'pass'\n"
@@ -9722,6 +9800,7 @@ exec {sys.executable} "$@"
             sail_root=Path("."),
             vllm_src=Path("../vllm-src"),
             previous_baseline=Path("../cursor.json"),
+            acceptance_file=Path("../acceptance.json"),
             target_sha=cand_sha,
             output_json=Path("../cpu-pass.json"),
             python_exe=str(fake_pass_py),

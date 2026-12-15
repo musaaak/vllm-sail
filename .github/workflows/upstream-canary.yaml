@@ -478,14 +478,16 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/post-merge-cpu
           # Manual runs can execute from a topic branch with a proposed pin.
-          # Use the verified pin on SAIL main for both CPU and bisect.
+          # Read the pin and reviewed drift from the same SAIL main commit.
           verified_pin_file=/tmp/post-merge-cpu/verified.commit
           if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
-            git show "${GITHUB_SHA}:.github/vllm-main-verified.commit" > "$verified_pin_file"
+            sail_main="${GITHUB_SHA}"
           else
             git fetch --quiet --depth=1 origin refs/heads/main
-            git show FETCH_HEAD:.github/vllm-main-verified.commit > "$verified_pin_file"
+            sail_main="$(git rev-parse FETCH_HEAD)"
           fi
+          git show "${sail_main}:.github/vllm-main-verified.commit" > "$verified_pin_file"
+          git show "${sail_main}:scripts/ci/patch_drift_acceptance.json" > /tmp/post-merge-cpu/acceptance.json
           verified_pin="$(tr -d '[:space:]' < "$verified_pin_file")"
           control_sha="${LAST_GREEN_SHA:-$verified_pin}"
           cursor_arg=()
@@ -588,6 +590,7 @@ jobs:
               --sail-root "$PWD" \
               --target-sha "${TARGET_SHA}" \
               --verified-pin-file "$verified_pin_file" \
+              --acceptance-file /tmp/post-merge-cpu/acceptance.json \
               "${baseline_arg[@]}" \
               --output-json /tmp/post-merge-cpu/cpu-result.json
             rc=$?
@@ -625,6 +628,7 @@ jobs:
                 --sail-wheels-dir /tmp/post-merge-wheels/vllm-sail \
                 --candidate-sha "${CANDIDATE_SHA}" \
                 --verified-pin-file /tmp/post-merge-cpu/verified.commit \
+                --acceptance-file /tmp/post-merge-cpu/acceptance.json \
                 "${base_arg[@]}" \
                 "${stage_arg[@]}" \
                 --pip-index-url "${SAIL_PIP_INDEX_URL}" \
@@ -1897,6 +1901,8 @@ jobs:
               tree: [
                 { path: pinPath, mode: "100644", type: "blob", sha: pinBlob.data.sha },
                 { path: manifestPath, mode: "100644", type: "blob", sha: manifestBlob.data.sha },
+                // A new reference pin starts with no reviewed exceptions.
+                { path: "scripts/ci/patch_drift_acceptance.json", mode: "100644", type: "blob", content: "[]\n" },
               ],
             });
             const newCommit = await github.rest.git.createCommit({

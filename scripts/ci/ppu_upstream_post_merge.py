@@ -5770,6 +5770,7 @@ def publish_sanitized_channels(
     non_ppu_repro: NonPpuReproEvidence | None = None,
     first_failing_author: str = "",
     known_soft_drift_count: int = 0,
+    reviewed_drift_count: int = 0,
     patch_checks: dict[str, Any] | None = None,
     baseline_control_failed: bool = False,
     run_url: str = "",
@@ -5882,6 +5883,7 @@ def publish_sanitized_channels(
             else "not_run",
             "ppu_skip_reason": safe_skip,
             "known_soft_drift_count": max(0, min(int(known_soft_drift_count), 10000)),
+            "reviewed_drift_count": max(0, min(int(reviewed_drift_count), 10000)),
             **_public_patch_checks(patch_checks),
         },
         "bisect": {
@@ -5911,7 +5913,8 @@ def publish_sanitized_channels(
         f"- **`vllm-sail` SHA:** `{sail}` · **Verified Pin:** `{pin}`",
         f"- **Images (build / runtime):** `{build_digest}` / `{runtime_digest}`",
         f"- **CPU fast check:** `{public_summary['checks']['cpu_fast_check']}` "
-        f"(known soft drift: `{public_summary['checks']['known_soft_drift_count']}`)",
+        f"(known soft drift: `{public_summary['checks']['known_soft_drift_count']}`, "
+        f"reviewed drift: `{public_summary['checks']['reviewed_drift_count']}`)",
         f"- **PPU smoke:** `{public_summary['checks']['ppu_smoke']}` "
         f"(skip reason: `{safe_skip}`)",
     ]
@@ -6688,11 +6691,17 @@ def _is_cpu_check_infra_returncode(
     )
 
 
-def _parse_cpu_drift_report(report: Any) -> tuple[str, int, dict[str, str]]:
-    """Extract only the first new target, soft count and opaque cursor data."""
+def _parse_cpu_drift_report(report: Any) -> tuple[str, int, int, dict[str, str]]:
+    """Extract only the first new target, drift counts and opaque cursor data."""
     if not isinstance(report, dict):
         raise ValueError("invalid patch drift report")
-    for field in ("removed", "incremental_drifted", "added", "known_soft_drifted"):
+    for field in (
+        "removed",
+        "incremental_drifted",
+        "added",
+        "known_soft_drifted",
+        "reviewed_drifted",
+    ):
         values = report.get(field, [])
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise ValueError(f"invalid patch drift field: {field}")
@@ -6715,7 +6724,12 @@ def _parse_cpu_drift_report(report: Any) -> tuple[str, int, dict[str, str]]:
         for k, v in raw.items()
     ):
         raise ValueError("invalid patch drift fingerprints")
-    return candidates[0], len(report.get("known_soft_drifted", [])), raw
+    return (
+        candidates[0],
+        len(report.get("known_soft_drifted", [])),
+        len(report.get("reviewed_drifted", [])),
+        raw,
+    )
 
 
 def run_sdk_cpu_fast_check(
@@ -6725,6 +6739,7 @@ def run_sdk_cpu_fast_check(
     target_sha: str,
     verified_pin: str,
     previous_baseline: Path | None = None,
+    acceptance_file: Path | None = None,
     output_json: Path,
     python_exe: str = sys.executable,
     max_stage: str = "",
@@ -6744,6 +6759,7 @@ def run_sdk_cpu_fast_check(
     env["VLLM_SOURCE_ROOT"] = str(vllm_src.resolve())
 
     known_soft_count = 0
+    reviewed_count = 0
     patch_fingerprints: dict[str, str] = {}
     patch_checks: dict[str, dict[str, str]] = {}
     failures: list[tuple[ProbeOutcome, str, str]] = []
@@ -6795,7 +6811,7 @@ def run_sdk_cpu_fast_check(
         )
 
     def _check_drift() -> None:
-        nonlocal known_soft_count, patch_fingerprints
+        nonlocal known_soft_count, reviewed_count, patch_fingerprints
         # The drift subprocess runs from /tmp, outside the caller's checkout.
         drift_json = output_json.parent.resolve() / "patch-drift-eval.json"
         drift_json.unlink(missing_ok=True)
@@ -6812,6 +6828,8 @@ def run_sdk_cpu_fast_check(
             "--json-output",
             str(drift_json),
         ]
+        if acceptance_file is not None:
+            drift_cmd.extend(["--acceptance-file", str(acceptance_file.resolve())])
         if previous_baseline is not None and previous_baseline.is_file():
             drift_cmd.extend(
                 [
@@ -6837,8 +6855,8 @@ def run_sdk_cpu_fast_check(
             sig = "patch_baseline"
             if drift.returncode in (0, 1):
                 report = json.loads(drift_json.read_text(encoding="utf-8"))
-                sig, known_soft_count, patch_fingerprints = _parse_cpu_drift_report(
-                    report
+                sig, known_soft_count, reviewed_count, patch_fingerprints = (
+                    _parse_cpu_drift_report(report)
                 )
         finally:
             drift_json.unlink(missing_ok=True)
@@ -6863,6 +6881,7 @@ def run_sdk_cpu_fast_check(
             "target_signature": safe_sig,
             "is_public_plugin_interface": outcome.is_public_plugin_interface,
             "known_soft_drift_count": known_soft_count,
+            "reviewed_drift_count": reviewed_count,
             "patch_checks": _public_patch_checks(patch_checks),
             "patch_fingerprints": patch_fingerprints,
         }
@@ -8656,6 +8675,7 @@ def run_cpu_bisect_probe(
     verified_pin: str,
     sail_wheels_dir: Path | None = None,
     previous_baseline: Path | None = None,
+    acceptance_file: Path | None = None,
     pip_index_url: str = "",
     output_json: Path,
     python_exe: str | None = None,
@@ -8901,6 +8921,7 @@ def run_cpu_bisect_probe(
                 target_sha=cand,
                 verified_pin=pin,
                 previous_baseline=previous_baseline,
+                acceptance_file=acceptance_file,
                 output_json=output_json,
                 python_exe=py_exe,
                 **({"max_stage": max_stage} if max_stage.strip() else {}),
@@ -10025,6 +10046,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
     )
     p_cpu.add_argument("--previous-baseline", type=Path, default=None)
+    p_cpu.add_argument("--acceptance-file", type=Path)
     p_cpu.add_argument("--max-stage", default="")
     p_cpu.add_argument("--output-json", type=Path, required=True)
 
@@ -10167,6 +10189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
     )
     p_cpu_probe.add_argument("--previous-baseline", type=Path, default=None)
+    p_cpu_probe.add_argument("--acceptance-file", type=Path)
     p_cpu_probe.add_argument("--max-stage", default="")
     p_cpu_probe.add_argument("--pip-index-url", default="")
     p_cpu_probe.add_argument("--output-json", type=Path, required=True)
@@ -10223,6 +10246,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             candidate_sha=args.candidate_sha,
             verified_pin=verified_pin,
             previous_baseline=args.previous_baseline,
+            acceptance_file=args.acceptance_file,
             pip_index_url=args.pip_index_url,
             output_json=args.output_json,
             python_exe=sys.executable,
@@ -10334,6 +10358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_sha=args.target_sha,
             verified_pin=verified_pin,
             previous_baseline=args.previous_baseline,
+            acceptance_file=args.acceptance_file,
             output_json=args.output_json,
             **({"max_stage": args.max_stage} if args.max_stage.strip() else {}),
         )
@@ -10865,6 +10890,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             non_ppu_repro=non_ppu_repro,
             first_failing_author=resolved_author,
             known_soft_drift_count=soft_drift,
+            reviewed_drift_count=int(cpu_meta.get("reviewed_drift_count") or 0),
             patch_checks=cpu_meta.get("patch_checks"),
             baseline_control_failed=det_sail_baseline_fail,
             run_url=args.run_url,
