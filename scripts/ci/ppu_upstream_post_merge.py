@@ -5734,6 +5734,23 @@ def render_sail_bucket_issue(
 # ---------------------------------------------------------------------------
 
 
+def _public_patch_checks(raw: Any) -> dict[str, dict[str, str]]:
+    """Allow only measured statuses and safe failure signatures from CPU metadata."""
+    checks = {}
+    for stage in ("patch_contracts", "patch_drift"):
+        entry = raw.get(stage) if isinstance(raw, dict) else None
+        status = entry.get("status") if isinstance(entry, dict) else None
+        if status not in ("pass", "fail", "infra_error"):
+            status = "not_run"
+        checks[stage] = {"status": status}
+        if status in ("fail", "infra_error"):
+            sig = entry.get("target_signature")
+            checks[stage]["target_signature"] = _sanitize_symbol(
+                sig if isinstance(sig, str) else "", stage
+            )
+    return checks
+
+
 def publish_sanitized_channels(
     *,
     gear: str,
@@ -5754,6 +5771,7 @@ def publish_sanitized_channels(
     non_ppu_repro: NonPpuReproEvidence | None = None,
     first_failing_author: str = "",
     known_soft_drift_count: int = 0,
+    patch_checks: dict[str, Any] | None = None,
     baseline_control_failed: bool = False,
     run_url: str = "",
     public_dir: Path,
@@ -5865,6 +5883,7 @@ def publish_sanitized_channels(
             else "not_run",
             "ppu_skip_reason": safe_skip,
             "known_soft_drift_count": max(0, min(int(known_soft_drift_count), 10000)),
+            **_public_patch_checks(patch_checks),
         },
         "bisect": {
             "first_failing_sha": (safe_first_bad or None) if status == "fail" else None,
@@ -5897,6 +5916,14 @@ def publish_sanitized_channels(
         f"- **PPU smoke:** `{public_summary['checks']['ppu_smoke']}` "
         f"(skip reason: `{safe_skip}`)",
     ]
+    for stage in ("patch_contracts", "patch_drift"):
+        check = public_summary["checks"][stage]
+        if check["status"] != "not_run":
+            signature = check.get("target_signature")
+            md_lines.append(
+                f"- **{stage}:** `{check['status']}`"
+                + (f" (`{signature}`)" if signature else "")
+            )
     if status in ("fail", "infra_error"):
         md_lines.extend(
             [
@@ -6662,6 +6689,36 @@ def _is_cpu_check_infra_returncode(
     )
 
 
+def _parse_cpu_drift_report(report: Any) -> tuple[str, int, dict[str, str]]:
+    """Extract only the first new target, soft count and opaque cursor data."""
+    if not isinstance(report, dict):
+        raise ValueError("invalid patch drift report")
+    for field in ("removed", "incremental_drifted", "added", "known_soft_drifted"):
+        values = report.get(field, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ValueError(f"invalid patch drift field: {field}")
+    candidates = (
+        report.get("removed")
+        or report.get("incremental_drifted")
+        or report.get("added")
+        or ["patch_baseline"]
+    )
+    raw = report.get("opaque_fingerprints")
+    if raw is None:
+        named = report.get("fingerprints")
+        if not isinstance(named, dict):
+            raise ValueError("missing patch drift fingerprints")
+        raw = {opaque_target_id(k): v for k, v in named.items() if v != "missing"}
+    if not isinstance(raw, dict) or not all(
+        OPAQUE_PATCH_KEY_RE.fullmatch(k)
+        and isinstance(v, str)
+        and (v == "additive" or re.fullmatch(r"[0-9a-f]{64}", v))
+        for k, v in raw.items()
+    ):
+        raise ValueError("invalid patch drift fingerprints")
+    return candidates[0], len(report.get("known_soft_drifted", [])), raw
+
+
 def run_sdk_cpu_fast_check(
     *,
     vllm_src: Path,
@@ -6689,6 +6746,106 @@ def run_sdk_cpu_fast_check(
 
     known_soft_count = 0
     patch_fingerprints: dict[str, str] = {}
+    patch_checks: dict[str, dict[str, str]] = {}
+    failures: list[tuple[ProbeOutcome, str, str]] = []
+
+    def _record_patch_check(stage: str, rc: int, sig: str, diagnostic: str) -> None:
+        if rc == 0:
+            patch_checks[stage] = {"status": "pass"}
+            return
+        status = "infra_error" if _is_cpu_check_infra_returncode(rc) else "fail"
+        safe_sig = (
+            _sanitize_patch_target_signature(sig)
+            if stage == "patch_drift"
+            else _sanitize_symbol(sig, stage)
+        )
+        patch_checks[stage] = {"status": status, "target_signature": safe_sig}
+        summary, excerpt = _capture_and_emit_cpu_diagnostic(
+            diagnostic.strip() or f"ERROR: {stage} exited with rc={rc}",
+            stage=stage,
+            target_signature=safe_sig,
+        )
+        failures.append((ProbeOutcome(status, stage, safe_sig), summary, excerpt))
+
+    def _check_contracts() -> None:
+        contracts = subprocess.run(
+            [
+                python_exe,
+                "-m",
+                "pytest",
+                "tests/ut/test_patch_contracts.py",
+                "-q",
+                "-rs",
+                "-m",
+                "upstream_source",
+                "--require-upstream-source",
+            ],
+            cwd=str(sail_root),
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        diagnostic = contracts.stdout + "\n" + contracts.stderr
+        match = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", diagnostic)
+        _record_patch_check(
+            "patch_contracts",
+            contracts.returncode,
+            match.group(1) if match else "patch_contracts",
+            diagnostic,
+        )
+
+    def _check_drift() -> None:
+        nonlocal known_soft_count, patch_fingerprints
+        # The drift subprocess runs from /tmp, outside the caller's checkout.
+        drift_json = output_json.parent.resolve() / "patch-drift-eval.json"
+        drift_json.unlink(missing_ok=True)
+        drift_cmd = [
+            python_exe,
+            str(sail_root.resolve() / "tools" / "check_patch_drift.py"),
+            "--vllm-src",
+            str(vllm_src.resolve()),
+            "--verified-commit",
+            pin,
+            "--candidate-commit",
+            target,
+            "--fetch-missing",
+            "--json-output",
+            str(drift_json),
+        ]
+        if previous_baseline is not None and previous_baseline.is_file():
+            drift_cmd.extend(
+                [
+                    "--previous-baseline",
+                    str(previous_baseline.resolve()),
+                    "--allow-known-soft-drift",
+                ]
+            )
+        drift_pypath = (
+            shim_dir + os.pathsep + env["PYTHONPATH"]
+            if env.get("PYTHONPATH")
+            else shim_dir
+        )
+        try:
+            drift = subprocess.run(
+                drift_cmd,
+                cwd="/tmp",
+                env={**env, "PYTHONPATH": drift_pypath},
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            sig = "patch_baseline"
+            if drift.returncode in (0, 1):
+                report = json.loads(drift_json.read_text(encoding="utf-8"))
+                sig, known_soft_count, patch_fingerprints = _parse_cpu_drift_report(
+                    report
+                )
+        finally:
+            drift_json.unlink(missing_ok=True)
+        _record_patch_check(
+            "patch_drift", drift.returncode, sig, drift.stderr + "\n" + drift.stdout
+        )
 
     def _write_result(
         outcome: ProbeOutcome,
@@ -6707,6 +6864,7 @@ def run_sdk_cpu_fast_check(
             "target_signature": safe_sig,
             "is_public_plugin_interface": outcome.is_public_plugin_interface,
             "known_soft_drift_count": known_soft_count,
+            "patch_checks": _public_patch_checks(patch_checks),
             "patch_fingerprints": patch_fingerprints,
         }
         if error_summary:
@@ -6803,132 +6961,28 @@ def run_sdk_cpu_fast_check(
         if max_rank is not None and max_rank <= 1:
             return _write_result(ProbeOutcome(status="pass"))
 
-        # Step 2: static upstream_source AST contract checks
-        contracts = subprocess.run(
-            [
-                python_exe,
-                "-m",
-                "pytest",
-                "tests/ut/test_patch_contracts.py",
-                "-q",
-                "-rs",
-                "-m",
-                "upstream_source",
-                "--require-upstream-source",
-            ],
-            cwd=str(sail_root),
-            env=env,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if contracts.returncode != 0:
-            is_infra = _is_cpu_check_infra_returncode(contracts.returncode)
-            combined_contracts = (
-                contracts.stdout + "\n" + contracts.stderr
-            ).strip() or (
-                f"ERROR: patch_contracts exited with rc={contracts.returncode}"
-            )
-            m = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", combined_contracts)
-            sig = m.group(1) if m else "patch_contracts"
-            err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
-                combined_contracts,
-                stage="patch_contracts",
-                target_signature=sig,
-            )
-            return _write_result(
-                ProbeOutcome(
-                    status="infra_error" if is_infra else "fail",
-                    stage="patch_contracts",
-                    target_signature=sig,
-                    is_public_plugin_interface=False,
-                ),
-                error_summary=err_sum,
-                traceback_excerpt=tb_excerpt,
-            )
+        # Full probes collect both diagnostics. Contract-only bisect probes
+        # stop at their requested stage and avoid fetching drift sources.
+        for stage, check in (
+            ("patch_contracts", _check_contracts),
+            ("patch_drift", _check_drift),
+        ):
+            if (
+                max_rank is not None
+                and CPU_FAST_CHECK_STAGE_ORDER.index(stage) > max_rank
+            ):
+                break
+            try:
+                check()
+            except RedactionViolationError:
+                raise
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                _record_patch_check(stage, 2, "", f"{type(exc).__name__}: {exc}")
 
-        if max_rank is not None and max_rank <= 2:
-            return _write_result(ProbeOutcome(status="pass"))
-
-        # Step 3: compare identical patch targets at the verified and probe SHAs.
-        # The drift subprocess runs from /tmp, outside the caller's checkout.
-        drift_json = output_json.parent.resolve() / "patch-drift-eval.json"
-        drift_json.unlink(missing_ok=True)
-        drift_cmd = [
-            python_exe,
-            str(sail_root.resolve() / "tools" / "check_patch_drift.py"),
-            "--vllm-src",
-            str(vllm_src.resolve()),
-            "--verified-commit",
-            pin,
-            "--candidate-commit",
-            target,
-            "--fetch-missing",
-            "--json-output",
-            str(drift_json),
-        ]
-        if previous_baseline is not None and previous_baseline.is_file():
-            drift_cmd.extend(
-                [
-                    "--previous-baseline",
-                    str(previous_baseline.resolve()),
-                    "--allow-known-soft-drift",
-                ]
-            )
-        drift_pypath = (
-            shim_dir + os.pathsep + env["PYTHONPATH"]
-            if env.get("PYTHONPATH")
-            else shim_dir
-        )
-        drift = subprocess.run(
-            drift_cmd,
-            cwd="/tmp",
-            env={**env, "PYTHONPATH": drift_pypath},
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    if drift_json.is_file():
-        drift_data = json.loads(drift_json.read_text(encoding="utf-8"))
-        known_soft_count = len(drift_data.get("known_soft_drifted") or [])
-        raw_opaque = drift_data.get("opaque_fingerprints")
-        if isinstance(raw_opaque, dict):
-            patch_fingerprints = {str(k): str(v) for k, v in sorted(raw_opaque.items())}
-        else:
-            patch_fingerprints = {
-                opaque_target_id(str(k)): str(v)
-                for k, v in sorted((drift_data.get("fingerprints") or {}).items())
-            }
-        drift_json.unlink(missing_ok=True)
-    else:
-        drift_data = {}
-    if drift.returncode != 0:
-        is_infra = _is_cpu_check_infra_returncode(drift.returncode)
-        candidates = (
-            list(drift_data.get("removed") or [])
-            + list(drift_data.get("incremental_drifted") or [])
-            + list(drift_data.get("added") or [])
-        )
-        sig = candidates[0] if candidates else "patch_baseline"
-        safe_sig = _sanitize_patch_target_signature(sig, "patch_baseline")
-        raw_drift = (drift.stderr + "\n" + drift.stdout).strip() or (
-            f"ERROR: patch_drift exited with rc={drift.returncode}"
-        )
-        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
-            raw_drift,
-            stage="patch_drift",
-            target_signature=safe_sig,
-        )
-        return _write_result(
-            ProbeOutcome(
-                status="infra_error" if is_infra else "fail",
-                stage="patch_drift",
-                target_signature=sig,
-                is_public_plugin_interface=False,
-            ),
-            error_summary=err_sum,
-            traceback_excerpt=tb_excerpt,
-        )
+    # Preserve the original failure order for bisection and issue bucketing.
+    if failures:
+        outcome, summary, excerpt = failures[0]
+        return _write_result(outcome, error_summary=summary, traceback_excerpt=excerpt)
 
     if max_rank is not None and max_rank <= 3:
         return _write_result(ProbeOutcome(status="pass"))
@@ -10818,6 +10872,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             non_ppu_repro=non_ppu_repro,
             first_failing_author=resolved_author,
             known_soft_drift_count=soft_drift,
+            patch_checks=cpu_meta.get("patch_checks"),
             baseline_control_failed=det_sail_baseline_fail,
             run_url=args.run_url,
             public_dir=args.public_dir,
