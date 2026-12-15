@@ -88,9 +88,7 @@ def test_measured_references(presets):
         assert baseline["schema_version"] == 1
         measured = baseline["metrics"]
         assert all(row["median_us"] > 0 for row in measured.values())
-        # Run 49231398931 failed in host provisioning for this point.
-        pending = {"verify_bs32_ctx128k"} if preset == "TP_verify" else set()
-        assert cases.keys() - pending <= measured.keys() <= cases.keys()
+        assert measured.keys() == cases.keys()
 
 
 def test_tp_prefill_reference(presets):
