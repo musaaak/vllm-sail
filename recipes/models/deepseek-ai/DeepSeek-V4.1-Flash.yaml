@@ -153,6 +153,7 @@ presets:
       - prefill_100k=102400
       - --output-json
       - forward.json
+  # Decode, mixed, cached and chunked share the limits of the largest mixed batch.
   TP_decode_only: &tp_decode_only
     hardware: zhenwu_m890
     select: *perf_target
@@ -160,8 +161,8 @@ presets:
       - --tokenizer-mode
       - deepseek_v41
       - --max-model-len=132224
-      - --max-num-batched-tokens=256
-      - --max-num-seqs=32
+      - --max-num-batched-tokens=4096
+      - --max-num-seqs=33
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
@@ -175,14 +176,7 @@ presets:
     ]
   # Mixed case names count only decodes. Each batch adds one prefill per rank.
   TP_mixed:
-    hardware: zhenwu_m890
-    select: *perf_target
-    args:
-      - --tokenizer-mode
-      - deepseek_v41
-      - --max-model-len=132224
-      - --max-num-batched-tokens=4096
-      - --max-num-seqs=33
+    <<: *tp_decode_only
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
@@ -194,15 +188,8 @@ presets:
       --case, "mixed_bs32_ctx128k=2048,32*1@131073",
       --output-json, forward.json
     ]
-  TP_cached: &tp_cached
-    hardware: zhenwu_m890
-    select: *perf_target
-    args:
-      - --tokenizer-mode
-      - deepseek_v41
-      - --max-model-len=132224
-      - --max-num-batched-tokens=2048
-      - --max-num-seqs=1
+  TP_cached:
+    <<: *tp_decode_only
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
@@ -211,7 +198,7 @@ presets:
       --output-json, forward.json
     ]
   TP_chunked:
-    <<: *tp_cached
+    <<: *tp_decode_only
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
@@ -220,7 +207,13 @@ presets:
       --output-json, forward.json
     ]
   TP_verify:
-    <<: *tp_decode_only
+    hardware: zhenwu_m890
+    args:
+      - --tokenizer-mode
+      - deepseek_v41
+      - --max-model-len=132224
+      - --max-num-batched-tokens=256
+      - --max-num-seqs=32
     select: &perf_verify
       features:
         tool_calling: false
