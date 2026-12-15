@@ -550,15 +550,20 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
             "const raw = Buffer.from(process.env.PAYLOAD_B64, 'base64');\n"
             "const sha = process.env.CTX_SHA;\n"
             "const eventName = process.env.CTX_EVENT || 'workflow_dispatch';\n"
+            "const headRepo = process.env.CTX_HEAD_REPO;\n"
             "let exported = null;\n"
             "let outputImage = null;\n"
             "const context = {\n"
             "  eventName,\n"
             "  sha,\n"
-            "  payload: process.env.CTX_EMPTY_PAYLOAD === '1' ? {} : { repository: { default_branch: 'main' } },\n"
+            "  payload: process.env.CTX_EMPTY_PAYLOAD === '1' ? {} : {\n"
+            "    repository: { default_branch: 'main' },\n"
+            "    pull_request: { head: { repo: { full_name: headRepo } } },\n"
+            "  },\n"
             "  repo: { owner: 'vllm-project', repo: 'vllm-sail' },\n"
             "};\n"
-            "const expectedRef = eventName === 'pull_request' ? 'main' : sha;\n"
+            "const forkPR = eventName === 'pull_request' && headRepo !== 'vllm-project/vllm-sail';\n"
+            "const expectedRef = forkPR ? 'main' : sha;\n"
             "const github = { rest: { repos: { getContent: async (args) => {\n"
             "  if (args.ref !== expectedRef || args.path !== 'scripts/ci/ppu_ci_images.json') throw new Error('bad args');\n"
             "  return { data: { type: 'file', content: raw.toString('base64') } };\n"
@@ -586,20 +591,27 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
             )
             assert proc.returncode == 0, proc.stderr
             assert proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
-            pr_proc = subprocess.run(
-                [node, str(harness)],
-                env={
-                    **os.environ,
-                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
-                    "CTX_SHA": "not-checked-for-pr",
-                    "CTX_EVENT": "pull_request",
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert pr_proc.returncode == 0, pr_proc.stderr
-            assert pr_proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
+            for head_repo, sha in (
+                ("contributor/vllm-sail", "not-checked-for-fork-pr"),
+                ("vllm-project/vllm-sail", "f" * 40),
+            ):
+                pr_proc = subprocess.run(
+                    [node, str(harness)],
+                    env={
+                        **os.environ,
+                        "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
+                        "CTX_SHA": sha,
+                        "CTX_EVENT": "pull_request",
+                        "CTX_HEAD_REPO": head_repo,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert pr_proc.returncode == 0, pr_proc.stderr
+                assert (
+                    pr_proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
+                )
 
         for bad in invalid_payloads:
             payload = json.dumps(bad).encode("utf-8")
@@ -1264,7 +1276,6 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
         "Name: vllm-sail\n"
         "Version: 0.0.0\n"
         "Provides-Extra: profiling\n"
-        "Requires-Dist: meteorjson>=3.13.0,<4\n"
         "Requires-Dist: transformers==5.19.0\n"
         'Requires-Dist: transformers>=5.18.0; python_version >= "3.10"\n'
         'Requires-Dist: transformers==5.20.0; python_version < "3.10"\n'
@@ -1334,10 +1345,6 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
     expected = [[*pip, "--dry-run", "--no-index", *extra_args, *selected]]
     if not preinstalled:
         expected.append([*pip, *extra_args, *selected])
-    expected.append(["-", "meteorjson", ""])
-    expected.append([*pip, "--dry-run", "--no-index", "meteorjson<4,>=3.13.0"])
-    if not preinstalled:
-        expected.append([*pip, "meteorjson<4,>=3.13.0"])
     constraint = str(tmp_path / "image-constraints.txt")
     assert recorded[metadata_index + 1 : -1] == [
         [args, constraint] for args in expected
