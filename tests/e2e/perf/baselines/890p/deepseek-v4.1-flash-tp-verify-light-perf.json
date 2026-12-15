@@ -6,6 +6,9 @@
     "verify_bs1_ctx32k": {
       "median_us": 11899.849609375
     },
+    "verify_bs32_ctx128k": {
+      "median_us": 34155.6875
+    },
     "verify_bs32_ctx32k": {
       "median_us": 32134.64453125
     },
