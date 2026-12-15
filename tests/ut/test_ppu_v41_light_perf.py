@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,7 @@ def presets():
         patch.syspath_prepend(str(ROOT / "scripts/ci"))
         import ppu_e2e_select as selector
         import ppu_recipe
+        import ppu_recipe_light_perf as runner
 
         entries = list(selector._recipe_entries(SLUG, "light_perf"))
         cases = {}
@@ -44,18 +46,51 @@ def presets():
                 key: case.split("=", 1)[1]
                 for key, case in ppu_recipe.light_perf_cases(resolved).items()
             }
-        jobs = selector.build_recipe_matrix(SLUG, "light_perf", capture_baseline=True)
-        captures = [
-            (e["preset"], e["capture_cases"].split(",")) for e in jobs["include"]
+        jobs = selector.build_recipe_matrix(SLUG, "light_perf")
+        assert jobs == selector.build_recipe_matrix(
+            SLUG, "light_perf", capture_baseline=True
+        )
+        modes = list(dict.fromkeys(name.partition("_")[0] for name in cases))
+        assert [job["key"] for job in jobs["include"]] == [
+            f"{SLUG}-{mode.lower()}" for mode in modes
         ]
-        for _, names in captures:
-            if any("ctx128k" in case for case in names):
-                assert len(names) == 1
-        for name, expected in cases.items():
-            assert [
-                case for p, names in captures if p == name for case in names
-            ] == list(expected)
+        for job, mode in zip(jobs["include"], modes, strict=True):
+            names = [f"{mode}_{scenario}" for scenario in SCENARIOS]
+            assert job["presets"].split(",") == names
+            assert json.loads(job["preset_cases"]) == {p: list(cases[p]) for p in names}
+            plans = {
+                e["preset"]: SimpleNamespace(
+                    resolved=r, argv=r["argv"], server_env=r["server_env"]
+                )
+                for e, r in entries
+                if e["preset"] in names
+            }
+            commands = runner._group_commands(plans)
+            expected = (
+                [[names[0]], names[1:-1], names[-1:]]
+                if mode == "TP"
+                else [names[:-1], names[-1:]]
+            )
+            assert [c["presets"] for c in commands] == expected
+            assert sum(c["argv"].count("--case") for c in commands) == sum(
+                len(cases[name]) for name in names
+            )
         return cases
+
+
+def test_measured_references(presets):
+    for preset, cases in presets.items():
+        suffix = preset.lower().replace("_", "-")
+        path = (
+            ROOT / "tests/e2e/perf/baselines/890p" / f"{SLUG}-{suffix}-light-perf.json"
+        )
+        baseline = json.loads(path.read_text())
+        assert baseline["schema_version"] == 1
+        measured = baseline["metrics"]
+        assert all(row["median_us"] > 0 for row in measured.values())
+        # Run 49231398931 failed in host provisioning for this point.
+        pending = {"verify_bs32_ctx128k"} if preset == "TP_verify" else set()
+        assert cases.keys() - pending <= measured.keys() <= cases.keys()
 
 
 def test_tp_prefill_reference(presets):

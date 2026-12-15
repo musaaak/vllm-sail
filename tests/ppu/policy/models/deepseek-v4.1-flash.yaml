@@ -9,6 +9,7 @@ accuracy_gate:
   save_per_question: true
 tiers:
   light_perf:
+    group_by_topology: true
     presets:
       - TP_prefill_only
       - TP_decode_only
