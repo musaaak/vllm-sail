@@ -672,8 +672,15 @@ def _mxfp4_e8m0_scales_to_fp32(scales: torch.Tensor) -> torch.Tensor:
 
     The unified PPU 1.7 entries accept float32 gran-32 scales and pack them
     into UE8M0 internally when ``disable_ue8m0_cast=False``.
+
+    Byte 0 is the minimum scale ``2 ** -127``, not +0.0: the plain exponent
+    shift yields all-zero bits, which silently drops every block value scaled
+    by it. ``2 ** -127`` lives in the FP32 subnormal pattern ``1 << 22``, so
+    the minimum exponent is materialized explicitly (issue #630).
     """
-    return (scales.to(torch.int32) << 23).view(torch.float32)
+    bits = scales.to(torch.int32) << 23
+    bits = torch.where(scales == 0, torch.full_like(bits, 1 << 22), bits)
+    return bits.view(torch.float32)
 
 
 def _ppu17_unified_fp4_operands(a, b):

@@ -191,13 +191,38 @@ def _int8_scaled_mm_azp_portable(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     """SM90 asymmetric INT8 fallback; B is [K, N] and the correction is
-    applied before scaling."""
-    acc = torch.mm(a.float(), b.float())
-    correction = azp_adj.float().reshape(1, -1)
+    applied before scaling.
+
+    The dot product and the zero-point correction stay in the integer
+    domain. A single float32 ``torch.mm`` loses integer exactness once a
+    partial sum passes ``2 ** 24``, and saturated K=2048 operands reach
+    ~33M, so the previous float32 form drifted from the exact result and
+    the drift survived the bf16 cast (issue #630). Splitting the reduction
+    into 512-wide chunks keeps every float32 partial sum and intermediate
+    inside the exact-integer range (512 * 128 * 128 == 2 ** 23), the
+    per-chunk integers are then summed as int64, and the correction reuses
+    the int32 azp buffers exactly — matching the INT32 accumulation the
+    cutlass/triton azp paths perform before scaling.
+    """
+    chunk = 512
+    acc = None
+    for start in range(0, b.shape[0], chunk):
+        partial = torch.mm(
+            a[:, start : start + chunk].float(),
+            b[start : start + chunk].float(),
+        )
+        # Each partial is an exact integer <= 2 ** 23, so this cast loses
+        # nothing and keeps the running total exact above 2 ** 24.
+        partial = partial.to(torch.int64)
+        acc = partial if acc is None else acc + partial
+    if acc is None:
+        acc = torch.zeros((a.shape[0], b.shape[1]), dtype=torch.int64, device=a.device)
+    correction = azp_adj.reshape(1, -1).to(torch.int64)
     if azp is not None:
-        correction = azp.float().reshape(-1, 1) * correction
-    acc = (acc - correction) * scale_a.float().reshape(-1, 1)
-    acc = acc * scale_b.float().reshape(1, -1)
+        correction = azp.reshape(-1, 1).to(torch.int64) * correction
+    acc = acc.sub(correction).to(torch.float32)
+    acc = acc * scale_a.reshape(-1, 1).float()
+    acc = acc * scale_b.reshape(1, -1).float()
     if bias is not None:
         acc = acc + bias.float()
     return acc.to(out_dtype)
