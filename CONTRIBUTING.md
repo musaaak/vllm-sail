@@ -115,6 +115,23 @@ default-branch code, separate from PR code. Approval notifications stay on
 GitHub-hosted runners; command handling, validation and reporting run in
 isolated containers on `sail-cluster`.
 
+#### Recheck a PR against one upstream commit
+
+On an open PR targeting the default branch, a repository writer can post
+`/ci canary --upstream-sha <40-hex-sha>` with a full lowercase vLLM commit.
+Append `--cpu-only` to stop after the wheel build and SDK CPU checks. For
+example, start with the first bad commit from bisect, then request a full run
+against the original failing candidate. Use a separate comment for each pair.
+
+[PR Canary](.github/workflows/ppu-pr-canary.yaml) checks the exact PR head
+against that commit. It compares upstream sources using the default branch's
+verified pin and previews the PR's proposed drift acceptance file. Full runs
+require a successful single-card Qwen3.8-27B TP1 Fast Sanity after CPU passes.
+The result comment records both SHAs and the Contract and Drift outcomes.
+If the head changes, post a new request. A green preview leaves formal PPU CI,
+Canary history, issue tracking and pin eligibility unchanged. After merging,
+run the regular upstream probe on the default branch to establish that evidence.
+
 The [CPU UT workflow](.github/workflows/ut.yaml) runs automatically on PRs
 targeting `main` or `master` and pushes to either branch. It also supports
 manual dispatch (`workflow_dispatch`). On PRs, it tests the merge ref across
