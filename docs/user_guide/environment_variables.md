@@ -45,6 +45,7 @@ python tools/render_env_docs.py --check
 | `VLLM_GDN_DECODE_KERNEL` | `auto` | `auto`, `cuda`, `pla`, `triton` | — | Select the GDN decode kernel independently of prefill and KDA (shared upstream name). |
 | `VLLM_SAIL_QSA_KERNEL` | `auto` | `auto`, `cuda`, `triton` | `VLLM_PPU_QSA_KERNEL` | Select the Qwen4Exp QSA sparse-attention kernel (`cuda` selects FA3's QSA path when supported). |
 | `VLLM_SAIL_SPARSE_MLA_FP8_PREFILL` | `0` | `0`, `1` | `VLLM_PPU_SPARSE_MLA_FP8_PREFILL` | Run the sparse-MQA prefill chunks of `fp8_ds_mla` models through flash_mla quantized (Q8/KV8 E4M3) attention instead of the FP8 mixed-batch decode kernel; requires the 512+64 MLA head layout, topk a multiple of 64 and at most 2176, Zhenwu M890 (capability 8.9) and a compatible `flash_mla` wheel. Fails fast when a deployment does not fit: set it to `0` to keep upstream's route. |
+| `VLLM_SAIL_DCP_SHARDQ` | `0` | `0`, `1` | `VLLM_PPU_DCP_SHARDQ` | Opt into DCP ShardQ for sparse-MLA prefill on PPU (gathered KV context pushed through symmetric memory); requires DCP == TP, interleave 1 and a symmetric-memory-capable SAIL PyTorch build. |
 | `VLLM_SAIL_FUSED_RMSNORM_QUANT` | `0` | `0`, `1` | `VLLM_PPU_FUSED_RMSNORM_QUANT` | Enable supported fused RMSNorm and quantization paths. |
 | `VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT` | `0` | `0`, `1` | `VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT` | Enable the optimized token-group quantization path. |
 | `VLLM_SAIL_USE_TRITON_INT8_QUANT` | `1` | `0`, `1` | `VLLM_PPU_USE_TRITON_INT8_QUANT` | Use Triton dynamic per-token INT8 activation quantization. |

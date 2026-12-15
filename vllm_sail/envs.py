@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS: int = 2
     VLLM_SAIL_DISABLE_MEGA_MHC: bool = False
     VLLM_SAIL_SPARSE_MLA_FP8_PREFILL: bool = False
+    VLLM_SAIL_DCP_SHARDQ: bool = False
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
     VLLM_SAIL_ENABLE_FP8_TO_INT8: bool = False
@@ -585,6 +586,21 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "topk a multiple of 64 and at most 2176, Zhenwu M890 (capability "
             "8.9) and a compatible `flash_mla` wheel. Fails fast when a "
             "deployment does not fit: set it to `0` to keep upstream's route."
+        ),
+    ),
+    # DCP ShardQ on the sparse FlashMLA path (Kimi K3.1). Opt-in: the gathered
+    # KV workspace needs symmetric memory (rendezvous + peer-pointer stores)
+    # that is not yet device-verified on PPU, so the gate fails closed by
+    # default. Requires decode_context_parallel_size == tensor_parallel_size,
+    # interleave 1, no ubatching and PCP 1 (the upstream use_shardq contract).
+    _bool_spec(
+        "VLLM_SAIL_DCP_SHARDQ",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Opt into DCP ShardQ for sparse-MLA prefill on PPU (gathered KV "
+            "context pushed through symmetric memory); requires DCP == TP, "
+            "interleave 1 and a symmetric-memory-capable SAIL PyTorch build."
         ),
     ),
     _bool_spec(

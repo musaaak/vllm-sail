@@ -44,6 +44,7 @@ BOOL_DEFAULTS = {
     "ENABLE_MOE_MARLIN": False,
     "DISABLE_MEGA_MHC": False,
     "SPARSE_MLA_FP8_PREFILL": False,
+    "DCP_SHARDQ": False,
     "USE_TRITON_INT8_QUANT": True,
     "ENABLE_FP8_TO_INT8": False,
     "STEP5_JOINT_PREPARE": True,

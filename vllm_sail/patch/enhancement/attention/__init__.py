@@ -28,6 +28,7 @@ Import order notes:
 """
 
 from vllm_sail.patch.enhancement.attention import (
+    dcp_shardq,  # noqa: F401 (SAIL Triton push kernel for DCP ShardQ)
     fa_utils,  # noqa: F401
     gdn,  # noqa: F401
     gdn_decode,  # noqa: F401
@@ -52,6 +53,7 @@ from vllm_sail.patch.enhancement.attention import (
     sparse_attn_indexer,  # noqa: F401
     sparse_mqa_indexer,  # noqa: F401 (requires mla_indexer and indexer_topk)
     sparse_attn_indexer_kpool,  # noqa: F401
+    sparse_mla_shardq,  # noqa: F401 (DCP ShardQ gate; lazy FlashMLA import)
     triton_decode_attention,  # noqa: F401
     dsv41_kv_record,  # noqa: F401
     dsv41_swa_mxfp8_insert,  # noqa: F401 (needs the kv_mxfp8 decision above)

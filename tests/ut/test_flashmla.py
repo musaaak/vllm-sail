@@ -192,6 +192,9 @@ def test_sparse_backend_import_registers_fp8_patch(modules, patch_utils_module):
         def _should_use_bf16_small_head_kernel(self, *args, **kwargs):
             return False
 
+        def _forward_fp8_kv_mixed_batch(self, *args, **kwargs):
+            pass
+
     original = Impl._fp8_flash_mla_kernel
     modules("torch")
     modules("vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: True))
@@ -209,6 +212,13 @@ def test_sparse_backend_import_registers_fp8_patch(modules, patch_utils_module):
     assert replacement is plugin.fp8_flash_mla_kernel
     assert patch_utils_module.original_of(replacement, target) is original
     assert target in {record.target for record in patch_utils_module.PATCH_REGISTRY}
+    gathered_target = (
+        f"{backend.__name__}.FlashMLASparseImpl._forward_fp8_kv_mixed_batch"
+    )
+    assert Impl._forward_fp8_kv_mixed_batch is plugin.forward_fp8_kv_mixed_batch
+    assert gathered_target in {
+        record.target for record in patch_utils_module.PATCH_REGISTRY
+    }
 
 
 @pytest.mark.parametrize("heads", [1, 8, 16, 32, 48, 64, 96, 128])
