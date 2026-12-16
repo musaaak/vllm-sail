@@ -477,7 +477,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/post-merge-cpu
-          verified_pin="$(tr -d '[:space:]' < .github/vllm-main-verified.commit)"
+          # Manual runs can execute from a topic branch with a proposed pin.
+          # Use the verified pin on SAIL main for both CPU and bisect.
+          verified_pin_file=/tmp/post-merge-cpu/verified.commit
+          if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
+            git show "${GITHUB_SHA}:.github/vllm-main-verified.commit" > "$verified_pin_file"
+          else
+            git fetch --quiet --depth=1 origin refs/heads/main
+            git show FETCH_HEAD:.github/vllm-main-verified.commit > "$verified_pin_file"
+          fi
+          verified_pin="$(tr -d '[:space:]' < "$verified_pin_file")"
           control_sha="${LAST_GREEN_SHA:-$verified_pin}"
           cursor_arg=()
           if [[ -f /tmp/post-merge-route/cursor.json ]]; then
@@ -517,6 +526,7 @@ jobs:
               --vllm-repo /tmp/vllm-src \
               --sail-root "$PWD" \
               --target-sha "${TARGET_SHA}" \
+              --verified-pin-file "$verified_pin_file" \
               --last-green-sha "${control_sha}" \
               --fallback-green-shas "${FALLBACK_GREEN_SHAS}" \
               --rc-tag "${RC_TAG}" \
@@ -531,6 +541,7 @@ jobs:
 
           baseline_arg=()
           if [[ -f /tmp/post-merge-route/cursor.json ]]; then
+            # Preserve CPU acceptance history along with the fingerprints.
             cp /tmp/post-merge-route/cursor.json /tmp/post-merge-cpu/prev-baseline.json
             baseline_arg=(--previous-baseline /tmp/post-merge-cpu/prev-baseline.json)
           fi
@@ -576,6 +587,7 @@ jobs:
               --vllm-src /tmp/vllm-src \
               --sail-root "$PWD" \
               --target-sha "${TARGET_SHA}" \
+              --verified-pin-file "$verified_pin_file" \
               "${baseline_arg[@]}" \
               --output-json /tmp/post-merge-cpu/cpu-result.json
             rc=$?
@@ -612,7 +624,7 @@ jobs:
                 --sail-root "${SAIL_ROOT}" \
                 --sail-wheels-dir /tmp/post-merge-wheels/vllm-sail \
                 --candidate-sha "${CANDIDATE_SHA}" \
-                --verified-pin-file "${SAIL_ROOT}/.github/vllm-main-verified.commit" \
+                --verified-pin-file /tmp/post-merge-cpu/verified.commit \
                 "${base_arg[@]}" \
                 "${stage_arg[@]}" \
                 --pip-index-url "${SAIL_PIP_INDEX_URL}" \
@@ -624,7 +636,7 @@ jobs:
               --fallback-green-shas "${FALLBACK_GREEN_SHAS}" \
               --rc-tag "${RC_TAG}" \
               "${cursor_arg[@]}" \
-              --verified-pin-file .github/vllm-main-verified.commit \
+              --verified-pin-file "$verified_pin_file" \
               --red-sha "${TARGET_SHA}" \
               --probe-cmd "${probe_cmd}" \
               --initial-red-json /tmp/post-merge-cpu/cpu-result.json \

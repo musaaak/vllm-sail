@@ -74,12 +74,13 @@ Patch maintenance needs a real vLLM environment:
 ```bash
 python tools/patch_manifest.py
 python tools/patch_manifest.py --output /tmp/patch-report.md
-python tools/check_patch_drift.py
+python tools/check_patch_drift.py --vllm-src /path/to/vllm --candidate-commit <full-vllm-sha>
 ```
 
 The report defaults to stdout and reflects actual installation in that process
-and environment. Update the drift baseline only after reviewing changed upstream
-code.
+and environment. Fetch SAIL main before checking drift so the reference pin
+comes from the current main branch. Install the exact candidate vLLM build
+before running the comparison.
 
 Upstream kernel generation needs sailify and the manifest-pinned source:
 

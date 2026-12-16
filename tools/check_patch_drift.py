@@ -1,21 +1,36 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Compare patched upstream source with the committed per-target baseline."""
+"""Compare live SAIL patch targets across two exact upstream Git revisions."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import re
+import subprocess
 import sys
+import tarfile
+import tempfile
+from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = ROOT / "tools" / "patch_baseline.json"
+PIN_PATH = ".github/vllm-main-verified.commit"
 ADDITIVE = "additive"
-sys.path.insert(0, str(ROOT))
+MISSING = "missing"
+sys.path.append(str(ROOT))
 
+from tests.support.upstream import (  # noqa: E402
+    BLOCK_NODES,
+    DEF_NODES,
+    _names_in_body,
+    module_file,
+    resolve_symbol,
+)
 from tools._common import PatchEnvironmentError, load_patch_records  # noqa: E402
 
 
@@ -24,49 +39,282 @@ def opaque_target_id(target: str) -> str:
     return f"t_{hashlib.sha256(target.encode('utf-8')).hexdigest()[:24]}"
 
 
-def _fingerprints(records: list[Any]) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for record in records:
-        result[record.target] = (
-            ADDITIVE
-            if record.original_source is None
-            else hashlib.sha256(record.original_source.encode("utf-8")).hexdigest()
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(repo), *args],
+        text=True,
+        stderr=subprocess.PIPE,
+    ).strip()
+
+
+def _commit(repo: Path, sha: str, label: str, *, fetch_missing: bool) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError(f"{label} must be a full vLLM commit SHA")
+    try:
+        actual = _git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}")
+    except subprocess.CalledProcessError as exc:
+        if not fetch_missing:
+            raise ValueError(
+                f"{label} {sha} is unavailable in the vLLM repository"
+            ) from exc
+        _git(repo, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", sha)
+        actual = _git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}")
+    if actual != sha:
+        raise ValueError(f"{label} {sha} is not the expected vLLM commit")
+    return actual
+
+
+def _extract_sources(repo: Path, sha: str, destination: Path) -> None:
+    # Only regular Python blobs are needed. Avoid following Git symlinks or
+    # reading local working-tree edits when materializing either revision.
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(repo), "archive", sha, "vllm"],
+            stdout=archive,
+            stderr=subprocess.PIPE,
+            check=True,
         )
-    return dict(sorted(result.items()))
+        archive.seek(0)
+        with tarfile.open(fileobj=archive) as tree:
+            for entry in tree:
+                path = Path(entry.name)
+                if not entry.isfile() or path.suffix != ".py":
+                    continue
+                if path.parts[0] != "vllm" or ".." in path.parts:
+                    raise ValueError("unexpected path in vLLM source archive")
+                output = destination / path
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with tree.extractfile(entry) as source:
+                    output.write_bytes(source.read())
+    if not (destination / "vllm" / "__init__.py").is_file():
+        raise ValueError(f"vLLM package source is unavailable at {sha}")
+
+
+@lru_cache(maxsize=256)
+def _source_file(file: Path) -> tuple[list[str], ast.Module]:
+    text = file.read_text(encoding="utf-8")
+    return text.splitlines(keepends=True), ast.parse(text, filename=str(file))
+
+
+def _definition_variants(
+    body: list[ast.stmt], path: tuple[str, ...]
+) -> list[tuple[ast.AST, str]]:
+    """Keep definitions, assignments and their guards in lexical order."""
+    variants = []
+    for node in body:
+        if isinstance(node, DEF_NODES) and node.name == path[0]:
+            if len(path) == 1:
+                variants.append((node, ""))
+            elif isinstance(node, ast.ClassDef):
+                variants.extend(_definition_variants(node.body, path[1:]))
+        elif (
+            len(path) == 1
+            and isinstance(node, ast.Assign | ast.AnnAssign)
+            and path[0] in _names_in_body([node])
+        ):
+            variants.append((node, ""))
+        elif isinstance(node, BLOCK_NODES):
+            guard = (
+                ast.dump(node.test) if isinstance(node, ast.If) else type(node).__name__
+            )
+            for field in ("body", "orelse", "handlers", "finalbody"):
+                variants.extend(
+                    (definition, f"{guard}:{field}\n{context}")
+                    for definition, context in _definition_variants(
+                        getattr(node, field, []), path
+                    )
+                )
+    return variants
+
+
+def _definition_text(node: ast.AST, lines: list[str]) -> str:
+    first_line = min(
+        [
+            node.lineno,
+            *(decorator.lineno for decorator in getattr(node, "decorator_list", ())),
+        ]
+    )
+    return "".join(lines[first_line - 1 : node.end_lineno])
+
+
+def _body(root: Path, target: str, *, seen: frozenset[str] = frozenset()) -> str | None:
+    if target in seen:
+        raise ValueError(f"cyclic upstream alias for {target}")
+    resolved = resolve_symbol(root, target)
+    node = resolved.node
+    if node is None:
+        return None
+    if isinstance(node, ast.Import | ast.ImportFrom):
+        raise ValueError(f"upstream provider source is unavailable for {target}")
+    lines, tree = _source_file(resolved.file)
+    variants = _definition_variants(tree.body, resolved.symbol_path) or [(node, "")]
+    body = ""
+    for binding, context in variants:
+        body += context + _definition_text(binding, lines)
+        # Follow the provider in every branch, including local fallback stubs.
+        if isinstance(binding, ast.Assign | ast.AnnAssign) and isinstance(
+            binding.value, ast.Name
+        ):
+            parts = resolved.file.relative_to(root).with_suffix("").parts
+            module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+            provider = _body(root, f"{module}.{binding.value.id}", seen=seen | {target})
+            if provider is None:
+                raise ValueError(f"unresolved upstream assignment for {target}")
+            body += provider
+    provenance = ".".join(resolved.symbol_path)
+    return f"{resolved.file.relative_to(root)}:{provenance}\n{body}"
+
+
+def _fingerprints(
+    records: list[Any], reference: Path, candidate: Path
+) -> tuple[dict[str, str], dict[str, str]]:
+    baseline, current = {}, {}
+    for record in records:
+        if record.conditional_rebind:
+            continue
+        target = record.target
+        before = _body(reference, target)
+        after = _body(candidate, target)
+        if before is None and after is None:
+            if not record.was_missing:
+                raise ValueError(f"upstream source could not be resolved for {target}")
+            owner = target.rsplit(".", 1)[0]
+            for root in (reference, candidate):
+                file, attributes = module_file(root, owner)
+                if file is None or (attributes and _body(root, owner) is None):
+                    raise ValueError(
+                        f"upstream additive owner could not be resolved for {target}"
+                    )
+            baseline[target] = current[target] = ADDITIVE
+            continue
+        # A removed symbol is a deterministic change. A target that has no
+        # source on either side needs an explicit additive registry record.
+        baseline[target] = (
+            MISSING if before is None else hashlib.sha256(before.encode()).hexdigest()
+        )
+        current[target] = (
+            MISSING if after is None else hashlib.sha256(after.encode()).hexdigest()
+        )
+    if not current:
+        raise ValueError("no SAIL patch targets available for source comparison")
+    return baseline, current
 
 
 def _read_mapping_file(path: Path, label: str) -> dict[str, str] | None:
+    return _read_previous(path, label)[0]
+
+
+def _read_previous(path: Path, label: str) -> tuple[dict[str, str] | None, str | None]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ValueError(f"{label} is missing: {path}") from exc
+    green = None
     if isinstance(data, dict):
         for envelope_key in ("opaque_fingerprints", "patch_fingerprints"):
             if isinstance(data.get(envelope_key), dict):
-                fp = data[envelope_key]
-                if not fp:
-                    return None
-                data = fp
+                if envelope_key == "patch_fingerprints":
+                    green = _accepted_cpu_revision(data)
+                data = data[envelope_key]
                 break
     if not isinstance(data, dict) or not all(
         isinstance(key, str) and isinstance(value, str) for key, value in data.items()
     ):
         raise ValueError(f"{label} must map target strings to hashes")
-    return data
+    return (data or None), green
 
 
-def _read_baseline() -> dict[str, str]:
+def _accepted_cpu_revision(cursor: dict[str, Any]) -> str | None:
+    """Find the cursor's recorded successful CPU revision, excluding failures."""
+    green = cursor.get("last_cpu_green_sha")
+    if not isinstance(green, str) or not re.fullmatch(r"[0-9a-f]{40}", green):
+        return None
+    checked = cursor.get("last_cpu_checked_sha")
+    status = cursor.get("last_cpu_status")
+    if checked == green and status in ("fail", "infra_error"):
+        return None
+    history = cursor.get("probe_history")
+    records = [cursor.get("last_probe_record")]
+    if isinstance(history, list):
+        records.extend(history)
+    # History is newest first. A revocation takes precedence over an older pass.
+    for record in records:
+        if isinstance(record, dict) and record.get("upstream_sha") == green:
+            return green if record.get("cpu_status") == "pass" else None
+    return green if checked == green and status == "pass" else None
+
+
+def _previous_hash(previous: dict[str, str], target: str) -> str | None:
+    # An opaque entry can have been refreshed while an old named entry survives
+    # a merge. Always use the refreshed form when both are present.
+    return previous.get(opaque_target_id(target), previous.get(target))
+
+
+def _legacy_source_hash(root: Path, target: str) -> str | None:
+    """Reconstruct a legacy inspect hash only for an unambiguous direct body."""
+    file, attributes = module_file(root, target)
+    if file is None or not attributes:
+        return None
+    lines, tree = _source_file(file)
+    scope = tree.body
+    for attribute in attributes:
+        bindings = [
+            (stmt, binding)
+            for stmt in scope
+            if (binding := _names_in_body([stmt]).get(attribute)) is not None
+        ]
+        if len(bindings) != 1:
+            return None
+        statement, definition = bindings[0]
+        if statement is not definition or not isinstance(definition, DEF_NODES):
+            return None
+        scope = definition.body
+    return hashlib.sha256(_definition_text(definition, lines).encode()).hexdigest()
+
+
+def _migrate_legacy(
+    previous: dict[str, str],
+    baseline: dict[str, str],
+    current: dict[str, str],
+    candidate_root: Path,
+    accepted_source: Callable[[], Path],
+) -> dict[str, str]:
+    eligible = [
+        target
+        for target, fingerprint in current.items()
+        if fingerprint not in (MISSING, ADDITIVE)
+        and baseline[target] not in (MISSING, fingerprint)
+        and (prior := _previous_hash(previous, target)) is not None
+        and prior != fingerprint
+        and _legacy_source_hash(candidate_root, target) == prior
+    ]
+    if not eligible:
+        return previous
     try:
-        data = json.loads(BASELINE.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ValueError(
-            "tools/patch_baseline.json is missing; run this tool with --update"
-        ) from exc
-    if not isinstance(data, dict) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in data.items()
-    ):
-        raise ValueError("tools/patch_baseline.json must map target strings to hashes")
-    return data
+        accepted_root = accepted_source()
+    except (subprocess.CalledProcessError, OSError, ValueError, tarfile.TarError):
+        print(
+            "WARNING: Accepted CPU source unavailable for legacy cursor migration.",
+            file=sys.stderr,
+        )
+        return previous
+
+    migrated = previous.copy()
+    for target in eligible:
+        try:
+            source = _body(accepted_root, target)
+            legacy = _legacy_source_hash(accepted_root, target)
+        except (OSError, ValueError, SyntaxError):
+            continue
+        # Old maps could retain entries from older probes. Require the stored
+        # hash to describe this exact target at the successful revision as well.
+        if (
+            source is not None
+            and legacy == _previous_hash(previous, target)
+            and hashlib.sha256(source.encode()).hexdigest() == current[target]
+        ):
+            migrated[opaque_target_id(target)] = current[target]
+    return migrated
 
 
 def _describe(record: Any) -> str:
@@ -74,33 +322,32 @@ def _describe(record: Any) -> str:
 
 
 def evaluate_drift(
-    records: list[Any],
+    current: dict[str, str],
     baseline: dict[str, str],
     previous: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    current = _fingerprints(records)
-    added = sorted(current.keys() - baseline.keys())
-    removed = sorted(baseline.keys() - current.keys())
+    added = sorted(target for target, value in baseline.items() if value == MISSING)
+    removed = sorted(target for target, value in current.items() if value == MISSING)
     drifted = sorted(
         target
         for target in current.keys() & baseline.keys()
         if current[target] != baseline[target]
+        and target not in added
+        and target not in removed
     )
     if previous is None:
         incremental_drifted = list(drifted)
         known_soft_drifted: list[str] = []
     else:
-
-        def _prev_hash(target: str) -> str | None:
-            if target in previous:
-                return previous[target]
-            return previous.get(opaque_target_id(target))
-
         incremental_drifted = sorted(
-            target for target in drifted if _prev_hash(target) != current[target]
+            target
+            for target in drifted
+            if _previous_hash(previous, target) != current[target]
         )
         known_soft_drifted = sorted(
-            target for target in drifted if _prev_hash(target) == current[target]
+            target
+            for target in drifted
+            if _previous_hash(previous, target) == current[target]
         )
     if not (added or removed or drifted):
         status = "clean"
@@ -108,7 +355,9 @@ def evaluate_drift(
         status = "incremental_drift"
     else:
         status = "known_soft_drift"
-    opaque = dict(sorted((opaque_target_id(k), v) for k, v in current.items()))
+    opaque = dict(
+        sorted((opaque_target_id(k), v) for k, v in current.items() if v != MISSING)
+    )
     return {
         "status": status,
         "targets_count": len(current),
@@ -125,11 +374,12 @@ def evaluate_drift(
 def compare(
     records: list[Any],
     baseline: dict[str, str],
+    current: dict[str, str],
     *,
     previous: dict[str, str] | None = None,
     allow_known_soft_drift: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
-    report = evaluate_drift(records, baseline, previous=previous)
+    report = evaluate_drift(current, baseline, previous=previous)
     by_target = {record.target: record for record in records}
     added = report["added"]
     removed = report["removed"]
@@ -137,7 +387,7 @@ def compare(
 
     if not (added or removed or drifted):
         print(
-            f"OK: {report['targets_count']} patch targets match tools/patch_baseline.json"
+            f"OK: {report['targets_count']} patch targets match the verified vLLM source"
         )
         return False, report
 
@@ -148,7 +398,7 @@ def compare(
     ):
         print(
             f"KNOWN_SOFT_DRIFT: {len(report['known_soft_drifted'])} target(s) "
-            "unchanged since previous checked SHA:"
+            "unchanged from accepted CPU fingerprints:"
         )
         for target in report["known_soft_drifted"]:
             print(f"SOFT    {target}")
@@ -160,7 +410,7 @@ def compare(
         print(f"        {_describe(by_target[target])}")
     for target in removed:
         print(f"REMOVED {target}")
-        print("        delete its stale baseline entry or restore the patch")
+        print(f"        {_describe(by_target[target])}")
     for target in drifted:
         prefix = (
             "SOFT   "
@@ -169,25 +419,35 @@ def compare(
         )
         print(f"{prefix} {target}")
         print(f"        {_describe(by_target[target])}")
-        print(
-            "        compare the upstream body, update/remove the patch, then "
-            "rerun with --update"
-        )
     return True, report
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--update",
+        "--vllm-src", type=Path, required=True, help="vLLM Git repository"
+    )
+    parser.add_argument(
+        "--candidate-commit", required=True, help="full commit of the installed vLLM"
+    )
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument(
+        "--verified-commit", help="full upstream commit from a trusted SAIL pin"
+    )
+    reference.add_argument(
+        "--reference-sail-ref",
+        help="SAIL ref to read the pin from (default: refs/remotes/origin/main)",
+    )
+    parser.add_argument(
+        "--fetch-missing",
         action="store_true",
-        help="replace the baseline with hashes from the installed vLLM",
+        help="fetch missing exact commits from the vLLM origin",
     )
     parser.add_argument(
         "--previous-baseline",
         type=Path,
         default=None,
-        help="fingerprints JSON from the previous checked upstream SHA",
+        help="accepted CPU cursor or previous revision-source fingerprints JSON",
     )
     parser.add_argument(
         "--allow-known-soft-drift",
@@ -202,32 +462,106 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        records = load_patch_records("patch drift checking")
-        if args.update:
-            current = _fingerprints(records)
-            BASELINE.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
-            print(f"wrote {BASELINE} ({len(current)} patch targets)")
-            return 0
-        previous = (
-            _read_mapping_file(args.previous_baseline, "--previous-baseline")
-            if args.previous_baseline is not None
-            else None
+        verified = args.verified_commit or _git(
+            ROOT,
+            "show",
+            f"{args.reference_sail_ref or 'refs/remotes/origin/main'}:{PIN_PATH}",
         )
+        candidate = _commit(
+            args.vllm_src,
+            args.candidate_commit,
+            "candidate",
+            fetch_missing=args.fetch_missing,
+        )
+        verified = _commit(
+            args.vllm_src,
+            verified,
+            "verified reference",
+            fetch_missing=args.fetch_missing,
+        )
+        _verify_installed_candidate(candidate)
+        records = load_patch_records("patch drift checking")
+        previous, green = (
+            _read_previous(args.previous_baseline, "--previous-baseline")
+            if args.previous_baseline is not None
+            else (None, None)
+        )
+        with tempfile.TemporaryDirectory(prefix="sail-drift-") as tmp:
+            reference_root = Path(tmp) / "reference"
+            candidate_root = (
+                reference_root if candidate == verified else Path(tmp) / "candidate"
+            )
+            _extract_sources(args.vllm_src, verified, reference_root)
+            if candidate != verified:
+                _extract_sources(args.vllm_src, candidate, candidate_root)
+            baseline, current = _fingerprints(records, reference_root, candidate_root)
+            if previous and green:
+
+                def accepted_source() -> Path:
+                    # Reuse an archive only after the cursor proves its SHA passed.
+                    if green == candidate:
+                        return candidate_root
+                    if green == verified:
+                        return reference_root
+                    accepted = _commit(
+                        args.vllm_src,
+                        green,
+                        "accepted CPU revision",
+                        fetch_missing=args.fetch_missing,
+                    )
+                    accepted_root = Path(tmp) / "accepted"
+                    _extract_sources(args.vllm_src, accepted, accepted_root)
+                    return accepted_root
+
+                previous = _migrate_legacy(
+                    previous,
+                    baseline,
+                    current,
+                    candidate_root,
+                    accepted_source,
+                )
         failed, report = compare(
             records,
-            _read_baseline(),
+            baseline,
+            current,
             previous=previous,
             allow_known_soft_drift=args.allow_known_soft_drift,
         )
+        report.update(verified_commit=verified, candidate_commit=candidate)
+        print(f"Compared verified vLLM {verified} with candidate {candidate}")
         if args.json_output is not None:
             args.json_output.parent.mkdir(parents=True, exist_ok=True)
             args.json_output.write_text(
                 json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
         return 1 if failed else 0
-    except (PatchEnvironmentError, ValueError) as exc:
+    except subprocess.CalledProcessError as exc:
+        print(f"ERROR: Git source lookup failed: {exc.stderr}", file=sys.stderr)
+        return 2
+    except (
+        PatchEnvironmentError,
+        ValueError,
+        OSError,
+        SyntaxError,
+        tarfile.TarError,
+    ) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+
+
+def _verify_installed_candidate(expected: str) -> None:
+    try:
+        from vllm_sail.compat import _installed_vllm_commit, installed_vllm_version
+
+        actual = _installed_vllm_commit(installed_vllm_version())
+    except (ImportError, OSError) as exc:
+        raise PatchEnvironmentError(
+            "cannot verify the installed vLLM candidate"
+        ) from exc
+    if actual != expected:
+        raise ValueError(
+            f"installed vLLM commit {actual or 'unknown'} does not match candidate {expected}"
+        )
 
 
 if __name__ == "__main__":

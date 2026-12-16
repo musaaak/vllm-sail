@@ -1362,74 +1362,34 @@ def test_review_r1_container_build_candidate_export_works_under_posix_sh_and_bas
         assert pin_proc.stdout == "unset"
 
 
-def test_review_r2_real_patch_baseline_opaque_fingerprints_pass_redaction_and_diff(
+def test_dynamic_patch_fingerprints_pass_public_redaction_and_cursor_round_trip(
     tmp_path,
 ):
-    from types import SimpleNamespace
-
     from tools import check_patch_drift
 
-    def _to_records(source_by_target: dict[str, str | None]):
-        return [
-            SimpleNamespace(target=k, original_source=v)
-            for k, v in source_by_target.items()
-        ]
-
-    real_baseline = _read_json(REPO_ROOT / "tools/patch_baseline.json")
-    assert len(real_baseline) >= 300
-    # Raw baseline contains confidential/long symbols that trip public redaction.
+    target = "vllm.models.step5.common.ops.indexer_norm_rope._indexer_norm_rope"
+    baseline = {target: "a" * 64}
+    changed = {target: "b" * 64}
     with pytest.raises(post_merge.RedactionViolationError):
         post_merge.assert_zero_sensitive_leaks(
-            json.dumps({"patch_fingerprints": real_baseline})
+            json.dumps({"patch_fingerprints": changed})
         )
-
-    # Opaque mapping serializes cleanly through both redaction and cursor sanitization,
-    # while still detecting incremental drift on any of the 376 targets.
-    base_sources = {
-        k: (None if v == "additive" else f"body:{k}:{v}")
-        for k, v in real_baseline.items()
-    }
-    recorded = check_patch_drift._fingerprints(_to_records(base_sources))
-    drift_clean = check_patch_drift.evaluate_drift(_to_records(base_sources), recorded)
-    opaque_map = drift_clean["opaque_fingerprints"]
-    assert len(opaque_map) == len(real_baseline)
-    cpu_payload = json.dumps({"patch_fingerprints": opaque_map}, sort_keys=True)
-    post_merge.assert_zero_sensitive_leaks(cpu_payload)
-
-    cursor = _record_probe(None, _sha(601), patch_fingerprints=opaque_map)
-    cursor_file = tmp_path / "cursor.json"
-    cursor_text = json.dumps(cursor, indent=2, sort_keys=True)
-    post_merge.assert_zero_sensitive_leaks(cursor_text)
-    cursor_file.write_text(cursor_text, encoding="utf-8")
-
-    # Exercise a real model symbol that must be redacted, regardless of
-    # which public warmup aliases sort ahead of it in the baseline.
-    step5_key = "vllm.models.step5.common.ops.indexer_norm_rope._indexer_norm_rope"
-    assert step5_key in real_baseline
-    with pytest.raises(post_merge.RedactionViolationError):
-        post_merge.assert_zero_sensitive_leaks(step5_key)
-    prev_sources = {**base_sources, step5_key: "soft-drifted-body-v1"}
-    prev_opaque = check_patch_drift.evaluate_drift(_to_records(prev_sources), recorded)[
-        "opaque_fingerprints"
-    ]
-    cursor_soft = _record_probe(cursor, _sha(602), patch_fingerprints=prev_opaque)
-    prev_file = tmp_path / "prev-cursor.json"
-    prev_file.write_text(json.dumps(cursor_soft), encoding="utf-8")
-    loaded_prev = check_patch_drift._read_mapping_file(prev_file, "previous baseline")
-
-    same_soft = check_patch_drift.evaluate_drift(
-        _to_records(prev_sources), recorded, previous=loaded_prev
-    )
-    assert same_soft["known_soft_drifted"] == [step5_key]
-    assert same_soft["incremental_drifted"] == []
-
-    new_drift = check_patch_drift.evaluate_drift(
-        _to_records({**base_sources, step5_key: "incremental-drifted-body-v2"}),
-        recorded,
-        previous=loaded_prev,
-    )
-    assert new_drift["incremental_drifted"] == [step5_key]
-    safe_sig = post_merge._sanitize_patch_target_signature(step5_key)
+    report = check_patch_drift.evaluate_drift(changed, baseline)
+    opaque = report["opaque_fingerprints"]
+    assert report["incremental_drifted"] == [target]
+    assert opaque == {post_merge.opaque_target_id(target): "b" * 64}
+    cursor = _record_probe(None, _sha(601), patch_fingerprints=opaque)
+    post_merge.assert_zero_sensitive_leaks(json.dumps(cursor))
+    path = tmp_path / "cursor.json"
+    path.write_text(json.dumps(cursor), encoding="utf-8")
+    previous = check_patch_drift._read_mapping_file(path, "cursor")
+    soft = check_patch_drift.evaluate_drift(changed, baseline, previous)
+    assert soft["known_soft_drifted"] == [target]
+    assert soft["incremental_drifted"] == []
+    assert check_patch_drift.evaluate_drift({target: "c" * 64}, baseline, previous)[
+        "incremental_drifted"
+    ] == [target]
+    safe_sig = post_merge._sanitize_patch_target_signature(target)
     assert safe_sig.startswith("opaque_target:t_")
     post_merge.assert_zero_sensitive_leaks(safe_sig)
 
@@ -9345,6 +9305,7 @@ raise SystemExit(0)
         ("stale_mirror_infra", 2, False, False),
         ("wheel_fail", 2, False, False),
         ("deps_fail", 1, True, False),
+        ("candidate_drift", 1, True, True),
     ):
         for p in cpu_dir.glob("*.json"):
             p.unlink()
@@ -9362,13 +9323,15 @@ raise SystemExit(0)
             "FALLBACK_GREEN_SHAS": "",
             "RC_TAG": "",
             "control_sha": "a" * 40,
+            "verified_pin_file": str(cpu_dir / "verified.commit"),
+            "prior_cursor_path": str(cpu_dir / "prev-baseline.json"),
         }
         proc = subprocess.run(
             [
                 "bash",
                 "-c",
-                "set -euo pipefail\nbaseline_arg=()\ncursor_arg=(--cursor-file dummy)\n"
-                + rewritten_snippet,
+                'set -euo pipefail\nbaseline_arg=(--previous-baseline "$prior_cursor_path")\n'
+                "cursor_arg=(--cursor-file dummy)\n" + rewritten_snippet,
             ],
             cwd=str(replay_root),
             env=env_replay,
@@ -9380,9 +9343,41 @@ raise SystemExit(0)
         assert any("cpu-check" in c for c in calls) is exp_cpu_check
         bisect_calls = [c for c in calls if "bisect" in c]
         assert bool(bisect_calls) is exp_bisect
+        for call in calls:
+            if "cpu-check" in call or "bisect" in call:
+                assert (
+                    call[call.index("--verified-pin-file") + 1]
+                    == env_replay["verified_pin_file"]
+                )
+            if "cpu-check" in call:
+                assert (
+                    call[call.index("--previous-baseline") + 1]
+                    == env_replay["prior_cursor_path"]
+                )
         if exp_bisect:
             probe_cmd_val = bisect_calls[0][bisect_calls[0].index("--probe-cmd") + 1]
             assert "--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail" in probe_cmd_val
+            prior_cursor = cpu_dir / "prev-baseline.json"
+            prior_cursor.write_text("{}", encoding="utf-8")
+            nested = subprocess.run(
+                ["bash", "-c", probe_cmd_val],
+                cwd=replay_root,
+                env={
+                    **env_replay,
+                    "SAIL_ROOT": str(replay_root),
+                    "CANDIDATE_SHA": "c" * 40,
+                    "BISECT_MAX_STAGE": "patch_drift",
+                    "PROBE_RESULT_JSON": str(cpu_dir / "bisect-probe.json"),
+                },
+                capture_output=True,
+                text=True,
+            )
+            prior_cursor.unlink()
+            assert nested.returncode == 0, nested.stderr
+            call = json.loads(rlog.read_text(encoding="utf-8").splitlines()[-1])
+            assert "cpu-bisect-probe" in call
+            assert call[call.index("--previous-baseline") + 1] == str(prior_cursor)
+            assert call[call.index("--candidate-sha") + 1] == "c" * 40
         if mode_name in ("wheel_fail", "stale_mirror_infra"):
             res_meta = _read_json(cpu_dir / "cpu-result.json")
             assert res_meta["status"] == "infra_error"
@@ -9459,12 +9454,17 @@ def test_sdk_cpu_check_redacts_tracebacks_and_keeps_pass_schema(
     sail_root, vllm_src = cpu_diagnostic_roots
     pin_sha = "a" * 40
     cand_sha = "b" * 40
+    prior = tmp_path / "cursor.json"
+    prior.write_text(
+        json.dumps(_record_probe(None, pin_sha, pin=pin_sha)), encoding="utf-8"
+    )
 
     check_sdk = partial(
         post_merge.run_sdk_cpu_fast_check,
         vllm_src=vllm_src,
         sail_root=sail_root,
         verified_pin=pin_sha,
+        previous_baseline=prior,
     )
     # 1. Step 1 failure in `run_sdk_cpu_fast_check`: sanitized traceback in stderr & JSON
     fake_reg_py = tmp_path / "fake-reg-py.sh"
@@ -9514,7 +9514,16 @@ exit 1
     pass_out = tmp_path / "cpu-pass.json"
     (sail_root / "tools" / "check_patch_drift.py").write_text(
         "import json, sys; from pathlib import Path\n"
+        f"assert sys.argv[sys.argv.index('--verified-commit') + 1] == {pin_sha!r}\n"
+        f"assert sys.argv[sys.argv.index('--candidate-commit') + 1] == {cand_sha!r}\n"
+        f"assert sys.argv[sys.argv.index('--vllm-src') + 1] == {str(vllm_src.resolve())!r}\n"
+        "assert '--fetch-missing' in sys.argv\n"
+        "assert '--allow-known-soft-drift' in sys.argv\n"
+        "cursor = json.loads(Path(sys.argv[sys.argv.index('--previous-baseline') + 1]).read_text())\n"
+        f"assert cursor['last_cpu_green_sha'] == {pin_sha!r}\n"
+        "assert cursor['last_probe_record']['cpu_status'] == 'pass'\n"
         "p = Path(sys.argv[sys.argv.index('--json-output') + 1])\n"
+        f"assert str(p) == {str(tmp_path.resolve() / 'patch-drift-eval.json')!r}\n"
         "p.write_text(json.dumps({'known_soft_drifted': [], 'opaque_fingerprints': {}}), encoding='utf-8')\n",
         encoding="utf-8",
     )
@@ -9538,8 +9547,14 @@ exec {sys.executable} "$@"
         mp.setattr(
             post_merge, "check_kernel_manifest_compatibility", lambda *_a, **_kw: []
         )
+        mp.chdir(sail_root)
         rc_pass = check_sdk(
-            target_sha=pin_sha, output_json=pass_out, python_exe=str(fake_pass_py)
+            sail_root=Path("."),
+            vllm_src=Path("../vllm-src"),
+            previous_baseline=Path("../cursor.json"),
+            target_sha=cand_sha,
+            output_json=Path("../cpu-pass.json"),
+            python_exe=str(fake_pass_py),
         )
     assert rc_pass == 0
     pass_payload = _read_json(pass_out)
@@ -9595,7 +9610,7 @@ raise SystemExit(1)
         )
         capsys.readouterr()
         rc_manifest = check_sdk(
-            target_sha=pin_sha,
+            target_sha=cand_sha,
             output_json=manifest_fail_out,
             python_exe=str(fake_pass_py),
         )

@@ -3405,7 +3405,11 @@ def advance_cursor(
     )
 
     def _merge_patch_fingerprints() -> None:
-        if cpu_status == "pass" and patch_fingerprints:
+        if (
+            cpu_status == "pass"
+            and status not in ("fail", "infra_error")
+            and patch_fingerprints
+        ):
             for k, v in patch_fingerprints.items():
                 assert_zero_sensitive_leaks(k)
                 if (
@@ -6845,11 +6849,20 @@ def run_sdk_cpu_fast_check(
         if max_rank is not None and max_rank <= 2:
             return _write_result(ProbeOutcome(status="pass"))
 
-        # Step 3: check_patch_drift.py (incremental vs known baseline soft drift)
-        drift_json = output_json.parent / "patch-drift-eval.json"
+        # Step 3: compare identical patch targets at the verified and probe SHAs.
+        # The drift subprocess runs from /tmp, outside the caller's checkout.
+        drift_json = output_json.parent.resolve() / "patch-drift-eval.json"
+        drift_json.unlink(missing_ok=True)
         drift_cmd = [
             python_exe,
-            str(sail_root / "tools" / "check_patch_drift.py"),
+            str(sail_root.resolve() / "tools" / "check_patch_drift.py"),
+            "--vllm-src",
+            str(vllm_src.resolve()),
+            "--verified-commit",
+            pin,
+            "--candidate-commit",
+            target,
+            "--fetch-missing",
             "--json-output",
             str(drift_json),
         ]
@@ -6857,7 +6870,7 @@ def run_sdk_cpu_fast_check(
             drift_cmd.extend(
                 [
                     "--previous-baseline",
-                    str(previous_baseline),
+                    str(previous_baseline.resolve()),
                     "--allow-known-soft-drift",
                 ]
             )
@@ -6868,7 +6881,7 @@ def run_sdk_cpu_fast_check(
         )
         drift = subprocess.run(
             drift_cmd,
-            cwd=str(sail_root),
+            cwd="/tmp",
             env={**env, "PYTHONPATH": drift_pypath},
             capture_output=True,
             encoding="utf-8",

@@ -53,6 +53,8 @@ class PatchRecord:
     """True when the attribute did not previously exist (``allow_missing``)."""
     original_source: str | None = field(default=None, repr=False)
     """Source of the replaced original, when retrievable. Used for drift detection."""
+    conditional_rebind: bool = False
+    """An import-order-dependent alias of a separately patched provider."""
 
 
 #: Every patch installed in this process, in installation order.
@@ -158,6 +160,7 @@ def _patch_module_attribute(
     *,
     allow_missing: bool,
     allow_wrapping: bool,
+    conditional_rebind: bool,
     reason: str,
     remove_when: str,
 ) -> Callable[[PatchTarget], PatchTarget]:
@@ -209,6 +212,7 @@ def _patch_module_attribute(
                 kind="module",
                 was_missing=original_attribute is _MISSING,
                 original_source=original_source,
+                conditional_rebind=conditional_rebind,
             )
         )
         return replacement_attribute
@@ -350,6 +354,7 @@ def patch(
     remove_when: str,
     allow_missing: bool = False,
     allow_wrapping: bool = False,
+    conditional_rebind: bool = False,
 ) -> Callable[[PatchTarget], PatchTarget]:
     """Create a patch decorator for a module attribute or class attribute.
 
@@ -371,6 +376,8 @@ def patch(
             when the replacement's ``__wrapped__`` is the current target, as
             set by ``functools.wraps``. Duplicate installation and unrelated
             replacements still fail; each wrapper records its immediate original.
+        conditional_rebind: Mark a preloaded module alias whose provider is
+            already tracked by the registry.
 
     Raises:
         RuntimeError: The target is already patched.
@@ -394,6 +401,7 @@ def patch(
         target_attribute_name,
         allow_missing=allow_missing,
         allow_wrapping=allow_wrapping,
+        conditional_rebind=conditional_rebind,
         reason=reason,
         remove_when=remove_when,
     )

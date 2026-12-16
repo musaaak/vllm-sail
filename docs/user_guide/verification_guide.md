@@ -106,12 +106,39 @@ that source path, so source contracts and independent packing references cannot
 silently fall back to an absent checkout. Update the pin only after qualifying
 that exact revision. Repository branch protection determines the merge gate.
 
-The separate [upstream canary](../../.github/workflows/upstream-canary.yaml) runs
-weekly on Tuesday at 03:17 UTC and on manual dispatch. It installs upstream
-`main` and checks patch drift. A drift failure opens or updates the tracking
-issue and fails the job. Installation failure stops before that report step.
-This scheduled check does not replace PR checks, and none of these public CPU
-jobs runs PPU inference or `tests/e2e`.
+### Upstream post-merge compatibility
+
+The [upstream canary](../../.github/workflows/upstream-canary.yaml) tracks
+upstream changes separately from PR checks. It supports manual dispatch and
+two daily schedules when enabled. The automatic run can prioritize a release
+candidate over upstream `main`. Choose `gear=probe` to test a specific commit.
+
+```bash
+# Set VLLM_SHA to the full 40-character upstream commit to test.
+gh workflow run upstream-canary.yaml -R vllm-project/vllm-sail --ref main \
+  -f gear=probe -f upstream_ref="${VLLM_SHA:?set VLLM_SHA}"
+```
+
+Here `--ref` selects SAIL code and `upstream_ref` selects vLLM. Probes share
+history and can update tracking issues. Leave `last_green_sha` unset to use
+verified controls. Use `force=true` only when fresh evidence is needed for an
+already tested revision, since it also bypasses the PPU skip rules.
+
+Read `public-summary.json` in the `upstream-post-merge-public-*` artifact.
+Check `gear`, `status`, `commits` and `checks` before interpreting a green run.
+
+- For a failed probe, use `triage.stage`, `triage.target_signature` and the
+  `bisect` range. A CPU contract failure stops before patch drift and PPU
+  smoke. Reproduce it against each reported endpoint with the command below.
+- `daily_pin_bump` uses eligible probe history to open or update a pin PR.
+  A `noop` supplies no new test evidence.
+- Use `rc_qualify` for a release candidate or release branch. Check the
+  individual PPU pin UT and recipe sanity jobs for coverage.
+
+```bash
+VLLM_SOURCE_ROOT=/path/to/vllm-at-endpoint python -m pytest \
+  tests/ut/test_patch_contracts.py -q -m upstream_source --require-upstream-source
+```
 
 ### Recipe sanity results
 

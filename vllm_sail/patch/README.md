@@ -106,14 +106,8 @@ literal loops; opaque installers require feature-specific source and behavior
 checks. Unknown forms fail with their location. An additive target is declared
 explicitly with `allow_missing=True`, never inferred from unavailable source.
 
-There is no interface signature lock to refresh. The existing
-`python tools/check_patch_drift.py` and `tools/patch_baseline.json` remain required
-upgrade review signals: binding compatibility does not establish unchanged
-upstream behavior. Do not refresh that baseline merely for a body relocation.
-The drift checker does not follow helper dependencies, its records depend on
-the installation environment, and missing captured source can still be reported
-as additive. Retiring it needs a separate, reviewed source-provenance and upgrade
-comparison workflow that distinguishes unresolved source from additive targets.
+Binding compatibility and source drift are separate upgrade review signals.
+Run the revision comparison below when updating the upstream pin.
 
 ### Target forms
 
@@ -172,7 +166,41 @@ startup instead of silently doing nothing.
 
 ## Maintenance
 
-`tools/check_patch_drift.py` hashes the upstream source each patch replaced and
-compares it against `tools/patch_baseline.json`. On an upstream bump it reports
-exactly which patches now sit on changed code, with each patch's `reason` and
-`remove_when`, so realignment is a checklist. Run `--update` after reviewing.
+Install the exact candidate vLLM build and fetch the current SAIL main branch.
+From the SAIL checkout, run:
+
+```bash
+git fetch origin main
+python tools/check_patch_drift.py --vllm-src /path/to/vllm \
+  --candidate-commit <full-vllm-sha> --fetch-missing
+```
+
+The checker verifies the installed candidate SHA and reads immutable Git
+sources for both revisions. It takes the reference pin from SAIL
+`refs/remotes/origin/main` by default, including on a branch proposing a pin
+bump. Use `--reference-sail-ref` to name a verified SAIL ref in another local
+remote, or pass `--verified-commit` from a trusted pin. With `--fetch-missing`,
+the checker fetches missing exact commits from the vLLM repository's origin.
+
+The live registry supplies one target set for both revisions, so a new SAIL
+registration over unchanged upstream code passes. The comparison includes
+the upstream provider and source, and tracks the canonical providers for the
+import-order-dependent optional-kernel rebinds. An explicit additive patch
+passes when its owner exists and the attribute is absent in both revisions.
+Changed source, new upstream definitions and removed definitions require review
+with the patch's `reason` and `remove_when`. Missing revisions or unresolved
+source fail the check with an infrastructure diagnostic. The coverage is the
+registry installed in the current environment and its resolved Python source.
+
+Canary and CPU bisect use the same verified pin and keep opaque source
+fingerprints in the routing cursor. A previously observed body change can
+remain soft drift when the candidate fingerprint matches an accepted value.
+Pass the entire routing cursor to `--previous-baseline` to migrate legacy
+hashes. For a direct, unambiguous Python definition, the stored legacy hash
+must match the source at a recorded successful CPU revision, and that
+revision's Git-source fingerprint must match the candidate. A retained hash
+is checked per target against the accepted revision. Reexports, conditional
+definitions, and entries with unavailable evidence require normal drift
+review. A failed probe preserves the accepted fingerprints. Successful probes
+store the new fingerprints, while entries absent from the probe retain their
+previous values.

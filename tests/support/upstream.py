@@ -73,7 +73,9 @@ def _module_names(path: Path) -> dict[str, ast.AST]:
     return _names_in_body(ast.parse(path.read_text(encoding="utf-8")).body)
 
 
-def module_file(root: Path, dotted: str) -> tuple[Path | None, list[str]]:
+def module_file(
+    root: Path, dotted: str, *, require_attribute: bool = False
+) -> tuple[Path | None, list[str]]:
     """Split a dotted target into an upstream ``.py`` file plus attribute path.
 
     Uses the longest module prefix that maps to a real file or package, so
@@ -81,7 +83,7 @@ def module_file(root: Path, dotted: str) -> tuple[Path | None, list[str]]:
     ``vllm/config/compilation.py`` and leaves ``("Cfg", "method")``.
     """
     parts = dotted.split(".")
-    for depth in range(len(parts), 0, -1):
+    for depth in range(len(parts) - require_attribute, 0, -1):
         base = root.joinpath(*parts[:depth])
         as_file = base.with_suffix(".py")
         if as_file.is_file():
@@ -93,26 +95,30 @@ def module_file(root: Path, dotted: str) -> tuple[Path | None, list[str]]:
 
 
 def resolve_symbol(
-    root: Path, dotted: str, _seen: frozenset[str] = frozenset()
+    root: Path,
+    dotted: str,
+    _seen: frozenset[str] = frozenset(),
+    *,
+    require_attribute: bool = False,
 ) -> ResolvedSymbol:
     """Locate ``dotted`` in the upstream tree at ``root`` without importing."""
     if dotted in _seen:
         return ResolvedSymbol(None, (), None)
     seen = _seen | {dotted}
-    file, rest = module_file(root, dotted)
+    file, rest = module_file(root, dotted, require_attribute=require_attribute)
     if file is None:
         return ResolvedSymbol(None, tuple(rest), None)
     if not rest:
         return ResolvedSymbol(file, (), None)
     node: ast.AST | None = _module_names(file).get(rest[0])
-    if isinstance(node, ast.ImportFrom) and node.module:
+    if isinstance(node, ast.ImportFrom):
         module_parts = file.relative_to(root).with_suffix("").parts
-        imported_module = node.module
+        imported_module = node.module or ""
         if node.level:
             package = module_parts[:-1]
             imported_module = ".".join(
-                (*package[: len(package) - node.level + 1], node.module)
-            )
+                (*package[: len(package) - node.level + 1], *imported_module.split("."))
+            ).rstrip(".")
         for alias in node.names:
             if (alias.asname or alias.name) == rest[0]:
                 imported = resolve_symbol(
@@ -120,6 +126,7 @@ def resolve_symbol(
                     f"{imported_module}.{alias.name}"
                     + ("." + ".".join(rest[1:]) if len(rest) > 1 else ""),
                     seen,
+                    require_attribute=True,
                 )
                 if imported.present or imported_module.startswith("vllm."):
                     if not imported.present:
