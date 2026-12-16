@@ -3,7 +3,8 @@
 # Copied bodies resolve globals in their upstream module through bind_body.
 """PPU patches for ``vllm.model_executor.layers.sparse_attn_indexer``.
 
-The fork makes three changes to ``SparseAttnIndexer``:
+The fork makes three changes to ``SparseAttnIndexer`` and patches the
+module-level DCP top-k merge:
 
 * ``__init__`` warns instead of raising when DeepGEMM is missing on PPU;
   logits execution still requires SAIL DeepGEMM. Upstream raises on CUDA,
@@ -15,6 +16,8 @@ The fork makes three changes to ``SparseAttnIndexer``:
   op (registered by ``vllm_sail.ops``). Additive, installed with
   ``allow_missing=True``; the enabled-custom-op path reaches it through the
   ``custom_op_dispatch`` patch.
+* ``_merge_dcp_topk_global`` routes PPU to upstream's portable ROCm-style
+  pack/all-gather/select path; the CuTeDSL selector is SM100-only.
 
 The fork's module-level ``from vllm._ppu_ops import ppu_ops`` is what
 ``vllm_sail.ops`` replaces; importing it here ensures the custom op is
@@ -506,3 +509,72 @@ def sparse_attn_indexer_forward_ppu(
         self.topk_backend,
         # PPU MODIFICATION: end
     )
+
+
+_upstream_merge_dcp_topk_global = _indexer._merge_dcp_topk_global
+
+_probe_merge_calls = 0
+
+
+@patch(
+    _MODULE,
+    "_merge_dcp_topk_global",
+    reason=(
+        "Upstream's DCP top-k merge is CuTeDSL-only (SM100 selector) with no "
+        "PyTorch fallback, so every DCP step on PPU raises — warmup prefill, "
+        "prefill steps below the ShardQ threshold, and all decode steps. "
+        "Route PPU to upstream's portable ROCm-style path: Triton pack of "
+        "(fp32 score, global id) candidates, NCCL all-gather, int64 top-k, "
+        "Triton decode. Same selection order (score descending, id ascending "
+        "on ties); the direct symmetric-memory variant is not used."
+    ),
+    remove_when=(
+        "upstream's DCP merge grows a portable (non-CuTeDSL) path that PPU "
+        "can run, or a platform hook for the merge selector."
+    ),
+)
+def merge_dcp_topk_global(
+    logits: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+    dcp_rank: int,
+    dcp_world_size: int,
+    cp_interleave: int,
+    row_starts: torch.Tensor | None = None,
+    logits_dtype: torch.dtype = torch.float32,
+    num_positions: int | None = None,
+    direct_max_rows: int = 0,
+) -> None:
+    if not current_platform.is_ppu():
+        return _upstream_merge_dcp_topk_global(
+            logits,
+            topk_indices,
+            topk_tokens,
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+            row_starts=row_starts,
+            logits_dtype=logits_dtype,
+            num_positions=num_positions,
+            direct_max_rows=direct_max_rows,
+        )
+    if dcp_world_size <= 1:
+        return
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
+        pack_dcp_candidates,
+        select_dcp_candidates,
+    )
+
+    global _probe_merge_calls
+    _probe_merge_calls += 1
+    if _probe_merge_calls in (1, 100):
+        print(
+            f"[shardq-probe] merge call {_probe_merge_calls} rank={dcp_rank} "
+            f"rows={topk_indices.shape[0]} k={topk_tokens}",
+            flush=True,
+        )
+    packed = pack_dcp_candidates(
+        logits, topk_indices, dcp_rank, dcp_world_size, cp_interleave, row_starts
+    )
+    gathered = get_dcp_group().all_gather(packed, dim=1)
+    select_dcp_candidates(gathered, topk_indices)
