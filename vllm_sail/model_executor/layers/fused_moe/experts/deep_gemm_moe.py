@@ -63,6 +63,7 @@ from vllm_sail.utils.deep_gemm import (
     get_deep_gemm_config,
     get_mk_alignment_for_contiguous_layout,
     get_quant_mode,
+    has_bf16_grouped_gemm_api,
     has_fused_act_quant,
     is_deep_gemm_supported,
     is_ppu_15,
@@ -298,6 +299,9 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        is_bf16 = (weight_key, activation_key) == (None, None)
+        if is_bf16 and not has_bf16_grouped_gemm_api(masked=False):
+            return False
         SUPPORTED_W_A = [
             (None, None),
             (kFp8Static128BlockSym, kFp8Dynamic128Sym),

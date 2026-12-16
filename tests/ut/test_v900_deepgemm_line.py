@@ -17,6 +17,8 @@ is stubbed to its documented contract).
 from __future__ import annotations
 
 import ast
+import enum
+import sys
 import types
 from pathlib import Path
 
@@ -381,3 +383,246 @@ def test_permute_rounds_counts_and_marks_padding_only_on_unified(
         # Raw counts: the scatter labels exactly the real rows; no rewrite.
         assert rows[0:3] == [0, 0, 0]
         assert rows[3] == 1
+
+
+# ---------------------------------------------------------------------------
+# Select the standard MoE expert only when the BF16 grouped API for that layout
+# is callable. The 2.6 fixture keeps the generic modern names but has no legacy
+# BF16 nopad entry, so auto mode must fall back.
+# ---------------------------------------------------------------------------
+
+
+def _bf16_api_probe(namespace: dict[str, object]):
+    namespace["is_deep_gemm_supported"] = lambda: True
+    function(DEEP_GEMM, "has_bf16_grouped_gemm_api", namespace)
+    return namespace["has_bf16_grouped_gemm_api"]
+
+
+@pytest.mark.parametrize(
+    ("ppu17", "renamed", "extra_names", "standard", "masked"),
+    [
+        pytest.param(True, False, (), False, True, id="v900-2.6-fixture"),
+        pytest.param(
+            True,
+            True,
+            V900_NAMES,
+            True,
+            True,
+            id="v900-unified-fixture",
+        ),
+        pytest.param(
+            True,
+            False,
+            ("m_grouped_gemm_bf16_bf16_bf16_nt_nopad",),
+            True,
+            True,
+            id="v900-2.6-with-legacy-bf16-nopad",
+        ),
+        pytest.param(
+            False,
+            True,
+            ("m_grouped_gemm_bf16_bf16_bf16_nt_nopad",),
+            True,
+            True,
+            id="pre-v900-legacy-bf16-nopad",
+        ),
+    ],
+)
+def test_bf16_grouped_api_gate_tracks_resolved_layout(
+    ppu17: bool,
+    renamed: bool,
+    extra_names: tuple[str, ...],
+    standard: bool,
+    masked: bool,
+) -> None:
+    namespace, _ = _run_lazy_init(
+        ppu17=ppu17,
+        renamed=renamed,
+        package_names=LEGACY_NAMES + MODERN_NAMES + extra_names,
+    )
+    has_api = _bf16_api_probe(namespace)
+    assert has_api(masked=False) is standard
+    assert has_api(masked=True) is masked
+
+
+def _quant_scheme_fn(path: str, class_name: str, namespace: dict[str, object]):
+    probe = _bf16_api_probe(namespace)
+    namespace.update(
+        {
+            "has_bf16_grouped_gemm_api": probe,
+            "QuantKey": object,
+            "kFp8Static128BlockSym": object(),
+            "kFp8Dynamic128Sym": object(),
+            "kFp8StaticChannelSym": object(),
+            "kFp8DynamicTokenSym": object(),
+            "kInt8StaticChannelSym": object(),
+            "kInt8DynamicTokenSym": object(),
+            "kInt4Static32": object(),
+            "kMxfp4Static": object(),
+        }
+    )
+    return function(path, f"{class_name}._supports_quant_scheme", namespace)
+
+
+@pytest.mark.parametrize(
+    ("path", "class_name", "ppu17", "renamed", "expected"),
+    [
+        pytest.param(MOE, "PPUDeepGemmExperts", True, False, False, id="standard-2.6"),
+        pytest.param(
+            MOE, "PPUDeepGemmExperts", True, True, True, id="standard-unified"
+        ),
+        pytest.param(
+            BATCHED,
+            "PPUBatchedDeepGemmExperts",
+            True,
+            False,
+            True,
+            id="batched-2.6-masked-api-present",
+        ),
+        pytest.param(
+            BATCHED,
+            "PPUBatchedDeepGemmExperts",
+            True,
+            True,
+            True,
+            id="batched-unified",
+        ),
+    ],
+)
+def test_bf16_expert_support_checks_layout_api(
+    path: str,
+    class_name: str,
+    ppu17: bool,
+    renamed: bool,
+    expected: bool,
+) -> None:
+    names = LEGACY_NAMES + MODERN_NAMES + (V900_NAMES if renamed else ())
+    namespace, _ = _run_lazy_init(ppu17=ppu17, renamed=renamed, package_names=names)
+    fn = _quant_scheme_fn(path, class_name, namespace)
+    assert fn(None, None) is expected
+
+
+class _ActivationFormat(enum.Enum):
+    Standard = "Standard"
+    BatchedExperts = "BatchedExperts"
+
+
+class _UnquantizedBackend(enum.Enum):
+    PPU_DEEPGEMM = "PPU_DEEPGEMM"
+    BATCHED_PPU_DEEPGEMM = "BATCHED_PPU_DEEPGEMM"
+    ACEXT = "ACEXT"
+    TRITON = "TRITON"
+    BATCHED_TRITON = "BATCHED_TRITON"
+
+
+def _unquantized_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+    api_available,
+    *,
+    requested: str | None = None,
+) -> list[str]:
+    platform = types.ModuleType("vllm.platforms")
+    platform.current_platform = types.SimpleNamespace(is_ppu=lambda: True)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platform)
+    acext = types.ModuleType("vllm_sail.model_executor.layers.fused_moe.experts.acext")
+    acext.is_acext_supported = lambda: False
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_sail.model_executor.layers.fused_moe.experts.acext",
+        acext,
+    )
+    deep_gemm = types.ModuleType("vllm_sail.utils.deep_gemm")
+    deep_gemm.is_deep_gemm_supported = lambda: True
+    deep_gemm.has_bf16_grouped_gemm_api = api_available
+    monkeypatch.setitem(sys.modules, "vllm_sail.utils.deep_gemm", deep_gemm)
+    namespace = {
+        "mk": types.SimpleNamespace(FusedMoEActivationFormat=_ActivationFormat),
+        "ppu_envs": types.SimpleNamespace(VLLM_SAIL_MOE_BACKEND=requested),
+        "UnquantizedMoeBackend": _UnquantizedBackend,
+        "_upstream_get_priority_backends": lambda config: [],
+    }
+    fn = function(
+        "vllm_sail/registry/moe_backends/unquantized.py",
+        "_get_priority_backends",
+        namespace,
+    )
+    config = types.SimpleNamespace(
+        activation_format=_ActivationFormat.Standard,
+        use_batched_activation_format=False,
+        moe_parallel_config=types.SimpleNamespace(use_batched_activation_format=False),
+        moe_backend="auto",
+        has_bias=False,
+    )
+    return [backend.name for backend in fn(config)]
+
+
+def test_unquantized_v900_2_6_fixture_skips_standard_deepgemm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace, _ = _run_lazy_init(
+        ppu17=True, renamed=False, package_names=LEGACY_NAMES + MODERN_NAMES
+    )
+    has_api = _bf16_api_probe(namespace)
+
+    candidates = _unquantized_candidates(monkeypatch, has_api)
+
+    assert "PPU_DEEPGEMM" not in candidates
+    assert "TRITON" in candidates
+    # The masked API exists in the fixture, so the batched candidate stays;
+    # upstream rejects it for the Standard layout and selects TRITON.
+    assert "BATCHED_PPU_DEEPGEMM" in candidates
+
+
+def test_v900_2_6_fixture_bf16_dispatch_raises_missing(monkeypatch) -> None:
+    namespace, _ = _run_lazy_init(
+        ppu17=True, renamed=False, package_names=LEGACY_NAMES + MODERN_NAMES
+    )
+    function(DEEP_GEMM, "_missing", namespace)
+    wrapper = function(DEEP_GEMM, "m_grouped_bf16_gemm_nt_nopad", namespace)
+    args = (object(), object(), object(), object(), object())
+    with pytest.raises(RuntimeError, match="PPU DeepGEMM backend is not available"):
+        wrapper(*args)
+
+
+def test_v900_unified_fixture_bf16_dispatch_routes_contiguous() -> None:
+    namespace, _ = _run_lazy_init(
+        ppu17=True,
+        renamed=True,
+        package_names=LEGACY_NAMES + MODERN_NAMES + V900_NAMES,
+    )
+    function(DEEP_GEMM, "_missing", namespace)
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    namespace["_deep_gemm_apis"]["m_grouped_bf16_gemm_nt_contiguous"] = record
+    wrapper = function(DEEP_GEMM, "m_grouped_bf16_gemm_nt_nopad", namespace)
+    args = (object(), object(), object(), object(), object())
+
+    wrapper(*args)
+
+    assert calls == [(args[:4], {})]
+
+
+def test_v900_2_6_fixture_bf16_dispatch_uses_legacy_nopad_when_present() -> None:
+    namespace, _ = _run_lazy_init(
+        ppu17=True,
+        renamed=False,
+        package_names=LEGACY_NAMES
+        + MODERN_NAMES
+        + ("m_grouped_gemm_bf16_bf16_bf16_nt_nopad",),
+    )
+    function(DEEP_GEMM, "_missing", namespace)
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    namespace["_bf16_grouped_nopad_impl"] = record
+    wrapper = function(DEEP_GEMM, "m_grouped_bf16_gemm_nt_nopad", namespace)
+    args = (object(), object(), object(), object(), object())
+
+    wrapper(*args)
+
+    assert calls == [(args, {})]

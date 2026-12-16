@@ -389,3 +389,157 @@ def test_weight_preparation_keeps_backend_layout(kernel, backend, weight_shape):
     assert instance.use_deepgemm_int8_gemm is (
         aligned and backend in (None, "deepgemm")
     )
+
+
+@pytest.mark.parametrize(
+    ("input_symmetric", "int8_api", "expected"),
+    [
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_v900_int8_selection_rejects_asymmetric_or_missing_api(
+    kernel, input_symmetric, int8_api, expected
+):
+    """Asymmetric input or a missing API records the fallback on the kernel."""
+    instance, environment, _ = kernel
+    weight = Mock(spec=["data", "t", "shape", "sum"], shape=(128, 64))
+    scale = Mock(spec=["data"])
+    layer = SimpleNamespace(weight=weight, scale=scale, logical_widths=[128])
+
+    def replace(target, name, value):
+        setattr(target, name, value)
+
+    environment.update(
+        torch=SimpleNamespace(
+            int32="int32",
+            nn=SimpleNamespace(Parameter=lambda data, **kwargs: data),
+        ),
+        ppu_envs=SimpleNamespace(VLLM_SAIL_DENSE_BACKEND="deepgemm"),
+        current_platform=SimpleNamespace(
+            is_device_capability=lambda cap: False,
+        ),
+        _get_acext_int8_gemm=lambda: None,
+        is_deep_gemm_supported=lambda: True,
+        replace_parameter=replace,
+    )
+    # The V900 API probe is a function-local import in production.
+    deep_gemm_module = sys.modules["vllm_sail.utils.deep_gemm"]
+    deep_gemm_module.is_ppu_17 = lambda: True
+    deep_gemm_module.has_deep_gemm_api = lambda name: (
+        name == "int8_gemm_nt" and int8_api
+    )
+    instance.config = SimpleNamespace(
+        is_channelwise=True,
+        is_static_input_scheme=False,
+        input_symmetric=input_symmetric,
+    )
+    instance.layer_param_names = (
+        "weight",
+        "scale",
+        "input_scale",
+        "input_zp",
+        "azp_adj",
+    )
+
+    instance.process_weights_after_loading(layer)
+
+    assert instance.use_deepgemm_int8_gemm is expected
+    assert instance.weight_RowMajor is expected
+
+
+def _int8_warmup_harness():
+    class LinearBase:
+        pass
+
+    class CompressedTensorsLinearMethod:
+        pass
+
+    namespace = {
+        "ppu_envs": SimpleNamespace(VLLM_SAIL_DENSE_BACKEND=None),
+        "LinearBase": LinearBase,
+        "CompressedTensorsLinearMethod": CompressedTensorsLinearMethod,
+        "_extract_data_from_linear_base_module": lambda module: (
+            module.weight,
+            None,
+            None,
+        ),
+        "has_deep_gemm": lambda: True,
+    }
+    predicate = function(
+        "vllm_sail/model_executor/warmup/deep_gemm_warmup.py",
+        "_int8_linear_may_use_deep_gemm",
+        namespace,
+    )
+
+    def make_layer(*, use_deepgemm, ndim=2, with_scheme=True, with_kernel=True):
+        layer = LinearBase()
+        layer.quant_method = CompressedTensorsLinearMethod()
+        layer.quant_method.quantization_config = SimpleNamespace(
+            quant_format="int-quantized"
+        )
+        layer.weight = SimpleNamespace(ndim=ndim, name="w")
+        if with_scheme:
+            layer.scheme = SimpleNamespace()
+            if with_kernel:
+                layer.scheme.kernel = SimpleNamespace(
+                    use_deepgemm_int8_gemm=use_deepgemm
+                )
+        return layer
+
+    return predicate, make_layer
+
+
+@pytest.mark.parametrize(
+    ("use_deepgemm", "ndim", "with_scheme", "with_kernel", "expected"),
+    [
+        (True, 2, True, True, True),
+        (False, 2, True, True, False),
+        (True, 3, True, True, False),
+        (True, 2, False, True, False),
+        (True, 2, True, False, False),
+    ],
+)
+def test_int8_warmup_predicate_follows_selected_kernel(
+    use_deepgemm, ndim, with_scheme, with_kernel, expected
+):
+    predicate, make_layer = _int8_warmup_harness()
+    layer = make_layer(
+        use_deepgemm=use_deepgemm,
+        ndim=ndim,
+        with_scheme=with_scheme,
+        with_kernel=with_kernel,
+    )
+    assert predicate(layer) is expected
+
+
+def test_int8_warmup_skips_layers_whose_kernel_selected_fallback():
+    predicate, make_layer = _int8_warmup_harness()
+    warmed = []
+    warmup_model = function(
+        "vllm_sail/model_executor/warmup/deep_gemm_warmup.py",
+        "deepgemm_int8_gemm_nt_warmup",
+        {
+            "_int8_linear_may_use_deep_gemm": predicate,
+            "_extract_data_from_linear_base_module": lambda module: (
+                module.weight,
+                None,
+                None,
+            ),
+            "_deepgemm_int8_gemm_nt_warmup": lambda *, w, ws, max_tokens, pbar: (
+                warmed.append(w.name)
+            ),
+        },
+    )
+    enabled = make_layer(use_deepgemm=True)
+    enabled.weight.name = "enabled"
+    disabled = make_layer(use_deepgemm=False)
+    disabled.weight.name = "disabled"
+    model = SimpleNamespace(modules=lambda: [enabled, disabled])
+
+    warmup_model(model, 128)
+
+    # A disabled layer must not reach int8_gemm_nt(); that entry is absent or
+    # rejected when the kernel selected the fallback.
+    assert warmed == ["enabled"]

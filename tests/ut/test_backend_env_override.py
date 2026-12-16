@@ -193,6 +193,7 @@ def _unquantized_backends(
         monkeypatch,
         "vllm_sail.utils.deep_gemm",
         is_deep_gemm_supported=lambda: True,
+        has_bf16_grouped_gemm_api=lambda *, masked: True,
     )
     namespace = {
         "mk": types.SimpleNamespace(FusedMoEActivationFormat=_ActivationFormat),

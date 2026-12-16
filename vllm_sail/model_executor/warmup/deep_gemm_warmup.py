@@ -453,6 +453,13 @@ def _int8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
     ):
         return False
 
+    # Follow the kernel choice made during weight processing: asymmetric input
+    # or a package without int8_gemm_nt selects the fallback and must not be
+    # warmed through the disabled DeepGEMM entry.
+    kernel = getattr(getattr(module, "scheme", None), "kernel", None)
+    if not getattr(kernel, "use_deepgemm_int8_gemm", False):
+        return False
+
     w, _, _ = _extract_data_from_linear_base_module(module)
 
     return has_deep_gemm() and w.ndim == 2

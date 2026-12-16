@@ -470,6 +470,23 @@ def has_deep_gemm_api(name: str) -> bool:
     return callable(_deep_gemm_apis.get(name))
 
 
+def has_bf16_grouped_gemm_api(*, masked: bool) -> bool:
+    """Whether the BF16 grouped API for the selected MoE layout is callable.
+
+    Standard MoE calls ``m_grouped_bf16_gemm_nt_nopad``: the unified line maps
+    it to ``m_grouped_bf16_gemm_nt_contiguous``, while the older line needs the
+    legacy nopad entry. Batched MoE calls the masked entry.
+    """
+    if not is_deep_gemm_supported():
+        return False
+    _lazy_init()
+    if masked:
+        return callable(_bf16_grouped_masked_impl)
+    if is_ppu_17() and dg_has_renamed_entries():
+        return callable(_deep_gemm_apis.get("m_grouped_bf16_gemm_nt_contiguous"))
+    return callable(_bf16_grouped_nopad_impl)
+
+
 def _require_deep_gemm_api(name: str) -> Callable[..., Any]:
     _lazy_init()
     function = _deep_gemm_apis.get(name)
@@ -691,8 +708,15 @@ def _mxfp4_e8m0_scales_to_fp32(scales: torch.Tensor) -> torch.Tensor:
 
     The unified PPU 1.7 entries accept float32 gran-32 scales and pack them
     into UE8M0 internally when ``disable_ue8m0_cast=False``.
+
+    Byte 0 is the minimum scale ``2 ** -127``, not +0.0: the plain exponent
+    shift yields all-zero bits, which silently drops every block value scaled
+    by it. ``2 ** -127`` lives in the FP32 subnormal pattern ``1 << 22``, so
+    the minimum exponent is materialized explicitly (issue #630).
     """
-    return (scales.to(torch.int32) << 23).view(torch.float32)
+    bits = scales.to(torch.int32) << 23
+    bits = torch.where(scales == 0, torch.full_like(bits, 1 << 22), bits)
+    return bits.view(torch.float32)
 
 
 def _ppu17_unified_fp4_operands(a, b):
@@ -2095,6 +2119,7 @@ __all__ = [
     "is_ppu_15",
     "is_ppu_17",
     "has_deep_gemm_api",
+    "has_bf16_grouped_gemm_api",
     "get_deep_gemm_contiguous_alignment",
     "should_use_deepgemm_for_bf16_linear",
     "bf16_dense_deepgemm_enabled",

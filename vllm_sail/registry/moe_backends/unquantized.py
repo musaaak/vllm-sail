@@ -53,7 +53,10 @@ def _get_priority_backends(
     from vllm_sail.model_executor.layers.fused_moe.experts.acext import (
         is_acext_supported,
     )
-    from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
+    from vllm_sail.utils.deep_gemm import (
+        has_bf16_grouped_gemm_api,
+        is_deep_gemm_supported,
+    )
 
     activation_format = moe_config.activation_format
     requested = ppu_envs.VLLM_SAIL_MOE_BACKEND
@@ -62,6 +65,12 @@ def _get_priority_backends(
         and (not requested or requested == "deepgemm")
         and not moe_config.has_bias
     )
+    standard_deep_gemm_enabled = deep_gemm_enabled and has_bf16_grouped_gemm_api(
+        masked=False
+    )
+    batched_deep_gemm_enabled = deep_gemm_enabled and has_bf16_grouped_gemm_api(
+        masked=True
+    )
     acext_enabled = (
         is_acext_supported()
         and (not requested or requested == "acext")
@@ -69,11 +78,11 @@ def _get_priority_backends(
     )
 
     backends = []
-    if deep_gemm_enabled:
+    if standard_deep_gemm_enabled:
         backends.append(UnquantizedMoeBackend.PPU_DEEPGEMM)
     if acext_enabled:
         backends.append(UnquantizedMoeBackend.ACEXT)
-    if deep_gemm_enabled:
+    if batched_deep_gemm_enabled:
         backends.append(UnquantizedMoeBackend.BATCHED_PPU_DEEPGEMM)
     backends.extend(
         [UnquantizedMoeBackend.TRITON, UnquantizedMoeBackend.BATCHED_TRITON]
