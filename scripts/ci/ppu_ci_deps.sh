@@ -19,6 +19,33 @@ ppu_ci_install_if_missing() {
     ppu_ci_pip_install_online "$@"
 }
 
+ppu_ci_ensure_scipy() {
+    local numpy_version
+    numpy_version="$(python -I -c '
+import sys
+from importlib.metadata import version
+
+if sys.prefix != sys.base_prefix:
+    print(version("numpy"))
+')" || return
+    [[ "$numpy_version" == "1.26.4" ]] || return 0
+
+    local probe='
+import scipy
+from scipy.optimize import linear_sum_assignment
+
+print(f"SciPy {scipy.__version__} at {scipy.__file__}")
+'
+    if python -I -c "$probe" 2>/dev/null; then
+        return
+    fi
+
+    # The image venv can inherit a system SciPy that expects NumPy 2.
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+        ppu_ci_pip_install_online --no-deps --only-binary=:all: --force-reinstall 'scipy==1.16.3' || return
+    python -I -c "$probe"
+}
+
 ppu_ci_install_wheel_dependency() {
     local package=$1 extra=$2
     shift 2

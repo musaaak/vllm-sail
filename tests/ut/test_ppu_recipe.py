@@ -2086,6 +2086,12 @@ def test_recipe_evalscope_install_preserves_runtime_numpy(
         "    print('transformers==5.19.0')\n"
         "elif sys.argv[1] == '-c' and 'version(\"numpy\")' in sys.argv[2]:\n"
         "    print('1.26.4')\n"
+        "elif sys.argv[1:3] == ['-I', '-c']:\n"
+        "    if 'version(\"numpy\")' in sys.argv[3]:\n"
+        "        print('1.26.4')\n"
+        "    else:\n"
+        "        assert 'from scipy.optimize import linear_sum_assignment' in sys.argv[3]\n"
+        "        print('import scipy.optimize')\n"
         "elif sys.argv[1] == '-c':\n"
         "    assert sys.argv[2] == 'from evalscope import TaskConfig, run_task'\n"
         "    print('import evalscope')\n"
@@ -2119,10 +2125,10 @@ def test_recipe_evalscope_install_preserves_runtime_numpy(
     if expected_install:
         expected.append("pyarrow<26")
     packages = ["vllm.whl", "sail.whl", "transformers==5.19.0"]
-    if expected_install:
-        packages.append("evalscope==1.14.1")
     expected_output = [f"{package} {expected}" for package in packages]
+    expected_output.append("import scipy.optimize")
     if expected_install:
+        expected_output.append(f"evalscope==1.14.1 {expected}")
         expected_output.append("import evalscope")
     assert result.stdout.splitlines() == expected_output
 

@@ -1263,9 +1263,11 @@ def test_runtime_scripts_capture_same_image_stack_before_installing_wheels(scrip
         ("ppu_pin_ut.sh", "nvtx", "profiling"),
     ],
 )
-@pytest.mark.parametrize("preinstalled", [True, False])
+@pytest.mark.parametrize(
+    ("preinstalled", "scipy_ready"), [(True, True), (True, False), (False, False)]
+)
 def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
-    script, package, extra, preinstalled, tmp_path
+    script, package, extra, preinstalled, scipy_ready, tmp_path
 ):
     text = (ROOT / "scripts/ci" / script).read_text()
     start = text.index("python -m pip install")
@@ -1288,10 +1290,18 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
     python.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "scipy_installed = Path(os.environ['CALLS']).with_suffix('.scipy')\n"
         "with open(os.environ['CALLS'], 'a') as log:\n"
         "    log.write(json.dumps([sys.argv[1:], os.environ.get('PIP_CONSTRAINT')]) + '\\n')\n"
         "if sys.argv[1] == '-':\n"
         "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+        "if sys.argv[1:3] == ['-I', '-c']:\n"
+        "    if 'linear_sum_assignment' in sys.argv[3]:\n"
+        "        sys.exit(int(os.environ['SCIPY_READY'] == '0' and not scipy_installed.exists()))\n"
+        "    print('1.26.4')\n"
+        "if sys.argv[-1] == 'scipy==1.16.3':\n"
+        "    scipy_installed.touch()\n"
         "if '--dry-run' in sys.argv and os.environ['PREINSTALLED'] == '0':\n"
         "    sys.exit(1)\n"
     )
@@ -1314,6 +1324,7 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
             "PIP_CONSTRAINT": str(tmp_path / "image-constraints.txt"),
             "CALLS": str(calls),
             "PREINSTALLED": str(int(preinstalled)),
+            "SCIPY_READY": str(int(scipy_ready)),
             "BASH_ENV": "/dev/null",
         },
         cwd=tmp_path,
@@ -1346,9 +1357,30 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
     if not preinstalled:
         expected.append([*pip, *extra_args, *selected])
     constraint = str(tmp_path / "image-constraints.txt")
-    assert recorded[metadata_index + 1 : -1] == [
-        [args, constraint] for args in expected
-    ]
+    env_calls = recorded[metadata_index + 1 : -1]
+    assert all(value == constraint for _, value in env_calls)
+    wheel_calls = [args for args, _ in env_calls[: len(expected)]]
+    assert wheel_calls == expected
+    scipy_calls = [args for args, _ in env_calls[len(expected) :]]
+    version_check, import_check = scipy_calls[:2]
+    assert version_check[:2] == import_check[:2] == ["-I", "-c"]
+    assert 'version("numpy")' in version_check[2]
+    assert "from scipy.optimize import linear_sum_assignment" in import_check[2]
+    if scipy_ready:
+        assert scipy_calls == [version_check, import_check]
+    else:
+        assert scipy_calls == [
+            version_check,
+            import_check,
+            [
+                *pip,
+                "--no-deps",
+                "--only-binary=:all:",
+                "--force-reinstall",
+                "scipy==1.16.3",
+            ],
+            import_check,
+        ]
 
 
 @pytest.mark.parametrize(
