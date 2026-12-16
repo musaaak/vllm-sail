@@ -425,7 +425,8 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
                 == "${{ github.event.repository.default_branch }}"
             )
             script_body = set_image["with"]["script"]
-            assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
+            assert "'scripts/ci/ppu_ci_images.json'" in script_body
+            assert "'scripts/ci/ppu_ci_preview_images.json'" in script_body
             assert "process.env.DEFAULT_BRANCH" in script_body
             assert "default_branch" in script_body
             assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
@@ -462,6 +463,9 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
 
     from scripts.ci import ppu_ci_images
 
+    preview = ppu_ci_images.load_ci_images(
+        ROOT / "scripts/ci/ppu_ci_preview_images.json"
+    )
     checked_in = ppu_ci_images.load_ci_images()
     assert checked_in["schema"] == 1
     checked_in_ref = str(checked_in["runtime_image"])
@@ -494,6 +498,7 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
 
     valid_refs = [
         checked_in_ref,
+        str(preview["runtime_image"]),
         "registry.internal:5000/team/vllm-nightly:main_20261201",
         "registry:5000/team/vllm-nightly:main_20261201",
         "localhost/team/vllm:dev_1",
@@ -550,17 +555,24 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
             "const raw = Buffer.from(process.env.PAYLOAD_B64, 'base64');\n"
             "const sha = process.env.CTX_SHA;\n"
             "const eventName = process.env.CTX_EVENT || 'workflow_dispatch';\n"
+            "const headRepo = process.env.CTX_HEAD_REPO;\n"
             "let exported = null;\n"
             "let outputImage = null;\n"
             "const context = {\n"
             "  eventName,\n"
             "  sha,\n"
-            "  payload: process.env.CTX_EMPTY_PAYLOAD === '1' ? {} : { repository: { default_branch: 'main' } },\n"
+            "  payload: process.env.CTX_EMPTY_PAYLOAD === '1' ? {} : {\n"
+            "    repository: { default_branch: 'main' },\n"
+            "    pull_request: { head: { repo: { full_name: headRepo } } },\n"
+            "  },\n"
             "  repo: { owner: 'vllm-project', repo: 'vllm-sail' },\n"
             "};\n"
-            "const expectedRef = eventName === 'pull_request' ? 'main' : sha;\n"
+            "const forkPR = eventName === 'pull_request' && headRepo !== 'vllm-project/vllm-sail';\n"
+            "const expectedRef = forkPR ? 'main' : sha;\n"
             "const github = { rest: { repos: { getContent: async (args) => {\n"
-            "  if (args.ref !== expectedRef || args.path !== 'scripts/ci/ppu_ci_images.json') throw new Error('bad args');\n"
+            "  const preview = eventName === 'pull_request' && !forkPR;\n"
+            "  const expectedPath = preview ? 'scripts/ci/ppu_ci_preview_images.json' : 'scripts/ci/ppu_ci_images.json';\n"
+            "  if (args.ref !== expectedRef || args.path !== expectedPath) throw new Error('bad args');\n"
             "  return { data: { type: 'file', content: raw.toString('base64') } };\n"
             "} } } };\n"
             "const core = {\n"
@@ -586,20 +598,27 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
             )
             assert proc.returncode == 0, proc.stderr
             assert proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
-            pr_proc = subprocess.run(
-                [node, str(harness)],
-                env={
-                    **os.environ,
-                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
-                    "CTX_SHA": "not-checked-for-pr",
-                    "CTX_EVENT": "pull_request",
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert pr_proc.returncode == 0, pr_proc.stderr
-            assert pr_proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
+            for head_repo, sha in (
+                ("contributor/vllm-sail", "not-checked-for-fork-pr"),
+                ("vllm-project/vllm-sail", "f" * 40),
+            ):
+                pr_proc = subprocess.run(
+                    [node, str(harness)],
+                    env={
+                        **os.environ,
+                        "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
+                        "CTX_SHA": sha,
+                        "CTX_EVENT": "pull_request",
+                        "CTX_HEAD_REPO": head_repo,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert pr_proc.returncode == 0, pr_proc.stderr
+                assert (
+                    pr_proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
+                )
 
         for bad in invalid_payloads:
             payload = json.dumps(bad).encode("utf-8")

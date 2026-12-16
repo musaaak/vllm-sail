@@ -168,29 +168,32 @@ jobs:
         with:
           retries: 3
           script: |
-            if (context.eventName !== 'pull_request' && !/^[0-9a-f]{40}$/.test(context.sha)) {
+            const headRepository = context.payload?.pull_request?.head?.repo?.full_name;
+            const useDefaultBranch = context.eventName === 'pull_request'
+              && headRepository !== `${context.repo.owner}/${context.repo.repo}`;
+            if (!useDefaultBranch && !/^[0-9a-f]{40}$/.test(context.sha)) {
               throw new Error('Expected 40-character workflow commit SHA');
             }
             const defaultBranch = (process.env.DEFAULT_BRANCH || context.payload?.repository?.default_branch || '').trim();
-            if (context.eventName === 'pull_request' && !defaultBranch) {
+            if (useDefaultBranch && !defaultBranch) {
               throw new Error('Expected repository default_branch for pull_request event');
             }
-            const ref = context.eventName === 'pull_request'
-              ? defaultBranch
-              : context.sha;
+            const ref = useDefaultBranch ? defaultBranch : context.sha;
+            const preview = context.eventName === 'pull_request' && !useDefaultBranch;
+            const path = preview ? 'scripts/ci/ppu_ci_preview_images.json' : 'scripts/ci/ppu_ci_images.json';
             const { data } = await github.rest.repos.getContent({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              path: 'scripts/ci/ppu_ci_images.json',
+              path,
               ref,
             });
             if (Array.isArray(data) || data.type !== 'file' || typeof data.content !== 'string') {
-              throw new Error('scripts/ci/ppu_ci_images.json must be a regular file');
+              throw new Error(`${path} must be a regular file`);
             }
             const parsed = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
             const keys = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.keys(parsed).sort().join(',') : '';
             if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
-              throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
+              throw new Error(`Invalid schema in ${path}`);
             }
             const image = parsed.runtime_image;
             const validHost = (hostPort) => {
@@ -226,7 +229,7 @@ jobs:
               ok = colon > lastSlash && validRepo(image.slice(0, colon)) && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(image.slice(colon + 1));
             }
             if (!ok) {
-              throw new Error('Invalid runtime_image in scripts/ci/ppu_ci_images.json');
+              throw new Error(`Invalid runtime_image in ${path}`);
             }
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);

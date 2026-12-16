@@ -3114,9 +3114,10 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     )
     assert resolve_step["env"] == {
         "TRUSTED_DIR": "${{ steps.workspace.outputs.trusted }}",
+        "IMAGE_CONFIG": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'ppu_ci_preview_images.json' || 'ppu_ci_images.json' }}",
     }
     assert (
-        'python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --print-runtime-image'
+        'python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --print-runtime-image --config "${TRUSTED_DIR}/scripts/ci/${IMAGE_CONFIG}"'
         in resolve_step["run"]
     )
     assert "SOURCE_DIR" not in resolve_step["run"]

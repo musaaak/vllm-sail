@@ -166,9 +166,10 @@ jobs:
       - name: Validate trusted PPU runtime image config
         id: image
         env:
+          IMAGE_CONFIG: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'ppu_ci_preview_images.json' || 'ppu_ci_images.json' }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
         run: |
-          runtime_image="$(python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --print-runtime-image)"
+          runtime_image="$(python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --print-runtime-image --config "${TRUSTED_DIR}/scripts/ci/${IMAGE_CONFIG}")"
           test -n "$runtime_image"
           printf 'runtime_image=%s\n' "$runtime_image" >> "$GITHUB_OUTPUT"
 
