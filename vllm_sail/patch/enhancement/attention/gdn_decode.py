@@ -88,11 +88,6 @@ def _pla_unsupported_reason(layer):
     return "PLA decode kernels are unavailable; install a compatible PLA library"
 
 
-@patch(
-    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    "QwenGatedDeltaNetAttention.__init__",
-    **_META,
-)
 def __init__(self, *args, **kwargs):
     _upstream_init(self, *args, **kwargs)
     if not current_platform.is_ppu():
@@ -121,6 +116,17 @@ def __init__(self, *args, **kwargs):
         choice.active,
         choice.reason,
     )
+
+
+# gdn_pcp installs the PCP-sharded constructor first; this wrapper chains on
+# top of whichever constructor was captured at import time.
+__init__.__wrapped__ = _upstream_init
+patch(
+    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    "QwenGatedDeltaNetAttention.__init__",
+    allow_wrapping=True,
+    **_META,
+)(__init__)
 
 
 @patch(

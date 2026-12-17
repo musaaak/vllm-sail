@@ -25,11 +25,16 @@ Import order notes:
 * ``glm5next_kda`` likewise patches a module-level resolver of
   ``vllm.models.glm5next.common.kda`` that only runs at layer ``__init__`` time,
   so it is order-independent too.
+* ``gdn_pcp`` must come between ``gdn`` and ``gdn_decode``: it replaces
+  ``QwenGatedDeltaNetAttention.__init__`` with the PCP-sharded constructor,
+  and ``gdn_decode`` captures that constructor at module level to chain its
+  decode-backend selection on top.
 """
 
 from vllm_sail.patch.enhancement.attention import (
     fa_utils,  # noqa: F401
     gdn,  # noqa: F401
+    gdn_pcp,  # noqa: F401 (gdn_decode captures __init__ at module level)
     gdn_decode,  # noqa: F401
     kda,  # noqa: F401
     glm5next_kda,  # noqa: F401

@@ -39,6 +39,10 @@ Modules, and why each is import-on-install like the rest of the framework:
   manager selection, rank-local dummy-run budget and dual metadata builders
   (upstream PR #70326). Installs before the QSA patches so their captures see
   the PCP-aware bodies.
+* ``qwen4_exp_pcp`` — Qwen4Exp model/state PCP flow (upstream PR #70326):
+  GDN/PLE run on the gathered global batch with PCP-sharded GDN weights,
+  PLE n-gram context comes from the global batch, and the model state merges
+  local (builder 0) and global (builder 1) attention metadata.
 * ``qwen4_exp_qsa`` — route Qwen4Exp QSA through PPU FA3's CUDA kernel where it
   can run the shape; upstream hard-wires the Triton one.
 * ``qwen4_exp_qsa_fp4`` — QSA indexer compressed key cache as MXFP4, scored by
@@ -90,6 +94,7 @@ from vllm_sail.patch.enhancement.models import (
     qwen4_exp_cutedsl,  # noqa: F401
     qwen4_exp_mega_moe,  # noqa: F401
     qwen4_exp_pcp_worker,  # noqa: F401
+    qwen4_exp_pcp,  # noqa: F401
     qwen4_exp_qsa,  # noqa: F401
     qwen4_exp_qsa_fp4,  # noqa: F401
     step5_dsa_backend,  # noqa: F401
