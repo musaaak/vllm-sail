@@ -15,13 +15,12 @@ The routing is controlled by ``VLLM_GDN_DECODE_KERNEL``. Explicit ``pla``
 selects these kernels, ``cuda``/``triton`` bypass them, and ``auto`` retains
 ``VLLM_SAIL_USE_PLA`` as its compatibility preference. It is effective when:
 
-* running on the PPU platform (``current_platform.is_ppu()``);
-* the ``pla`` package is importable;
-* the per-call tensor constraints of the CUDA kernels are satisfied
-  (checked at the call sites): float32 ssm state pool, int32 state
-  indices, head dims K == V == 128, and -- because vLLM reserves slot 0
-  as NULL_BLOCK_ID (unlike sglang's PAD_SLOT_ID = -1) -- every call passes
-  ``is_sglang=False``.
+* the current platform is PPU and the ``pla`` package is importable
+* GDN Q, K and V share a float16 or bfloat16 activation dtype
+* the SSM state pool is float32, state indices are int32 and K == V == 128
+
+Every call passes ``is_sglang=False`` because vLLM reserves slot 0 as
+``NULL_BLOCK_ID`` and SGLang uses ``PAD_SLOT_ID = -1``.
 
 An explicit ``pla`` request raises on a missing dependency; ``auto`` permits
 the GDN resolver to select another backend. Prefill and KDA have separate

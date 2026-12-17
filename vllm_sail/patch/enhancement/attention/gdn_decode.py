@@ -68,6 +68,11 @@ def _pla_unsupported_reason(layer):
         return "PLA decode requires unscaled beta"
     if layer.head_k_dim != 128 or layer.head_v_dim != 128:
         return "PLA decode requires K=V=128"
+    if layer.model_config.dtype not in (torch.float16, torch.bfloat16):
+        return (
+            "PLA decode requires float16 or bfloat16 QKV activations, "
+            f"got {layer.model_config.dtype}"
+        )
     if layer.get_state_dtype()[1] != torch.float32:
         return (
             "PLA decode requires float32 SSM state; set --mamba-ssm-cache-dtype float32"

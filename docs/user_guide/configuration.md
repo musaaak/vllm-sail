@@ -56,19 +56,24 @@ input quantization is controlled separately by `VLLM_SAIL_USE_TRITON_INT8_QUANT`
 Asymmetric INT8 activation quantization still requires the unsupported CUTLASS
 zero-point path.
 
-On PPU, GDN decode `auto` prefers PLA when the legacy `VLLM_SAIL_USE_PLA`
-switch permits it and the model uses supported head dimensions and FP32 SSM
-state. Otherwise it tries the registered native fused kernel, then Triton.
+On PPU, GDN decode `auto` prefers PLA when `VLLM_SAIL_USE_PLA` permits it
+and the model meets the requirements below. Otherwise it tries the registered
+native fused kernel, then Triton.
 An explicit `pla`, `cuda` or `triton` choice overrides that legacy switch for
 GDN decode only. Prefill and KDA retain their existing selection.
 
-PLA decode requires `--mamba-ssm-cache-dtype float32` and K=V=128; the resolver
-does not change an existing cache dtype. Missing dependencies or unsupported
-static configurations fail early for explicit choices. Native `cuda` requires
-a real CUDA dispatch implementation, not just an operation schema or an
-unsupported-op stub. Its fused MTP kernel applies only to eligible batches;
-other batches use the existing Triton path. The new HGGC port still requires
-native build and device correctness verification before deployment.
+PLA decode requires Q, K and V to share an FP16 or BF16 dtype, an FP32 SSM
+state (`--mamba-ssm-cache-dtype float32`) and K=V=128. The resolver preserves
+the configured cache dtype. Direct GDN decode calls with FP32 activations
+fall back to Triton. Explicit backend choices fail at initialization for
+missing dependencies or unsupported static configurations, including `pla`
+with an FP32 model.
+
+Native `cuda` requires a real CUDA dispatch implementation. A schema or an
+unsupported-op stub is insufficient. Its fused MTP kernel applies only to
+eligible batches. Other batches use the existing Triton path. The new HGGC
+port still requires native build and device correctness verification before
+deployment.
 
 On PPU, Qwen4Exp QSA (query-sparse attention) `auto` selects FA3's QSA kernel
 when every gate passes and otherwise keeps the upstream Triton kernel, logging

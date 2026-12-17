@@ -99,13 +99,12 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     grid = (NV, HV, B) if split_batch_head_grid else (NV, B * HV)
     # PPU MODIFICATION: begin
 
-    # PPU SAIL CUDA PLA fast path (VLLM_SAIL_USE_PLA); see sail_cuda_pla.py
-    # for the gating conditions. The packed CUDA kernel requires a float32
-    # ssm state pool, int32 state indices and K == V == 128; unsatisfied
-    # calls fall back to Triton.
+    # PLA dispatches on the activation dtype independently of the FP32
+    # state pool. Direct FLA callers bypass the layer's backend selection.
     cuda_k_last_packed = get_sail_cuda_pla_k_last_packed()
     if (
         cuda_k_last_packed is not None
+        and mixed_qkv.dtype in (torch.float16, torch.bfloat16)
         and initial_state.dtype == torch.float32
         and ssm_state_indices.dtype == torch.int32
         and B > 0
@@ -245,10 +244,6 @@ def fused_sigmoid_gating_delta_rule_update(
         assert scale > 0, "scale must be positive"
     # PPU MODIFICATION: begin
 
-    # PPU SAIL CUDA PLA fast path (VLLM_SAIL_USE_PLA); see sail_cuda_pla.py
-    # for the gating conditions. The CUDA kernel requires a float32 ssm
-    # state pool, int32 state indices and K == V == 128.
-    #
     # A single branch routes both decode modes to PLA:
     # - Non-spec decode (1D indices, num_accepted_tokens is None): uses the
     #   fast decode path (T=1) with direct state write-back
@@ -261,7 +256,7 @@ def fused_sigmoid_gating_delta_rule_update(
     # Unsatisfied calls fall back to Triton.
     cuda_k_last = get_sail_cuda_pla_k_last()
     is_spec = num_accepted_tokens is not None
-    if (
+    pla_layout = (
         cuda_k_last is not None
         and beta_scale == 1.0
         and inplace_final_state
@@ -279,7 +274,21 @@ def fused_sigmoid_gating_delta_rule_update(
         and N > 0
         and K == 128
         and V == 128
+    )
+    # Only GDN uses this dtype check. KDA has a different gate layout.
+    if pla_layout and not is_kda and (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        or q.dtype != k.dtype
+        or q.dtype != v.dtype
     ):
+        # Triton reads row_start + token for each state write. PLA accepts
+        # one final slot per sequence, even for multi-token rows. T bounds
+        # the row length without reading cu_seqlens on the host.
+        if ssm_state_indices.ndim == 1 and T > 1:
+            ssm_state_indices = ssm_state_indices[:, None].expand(-1, T).contiguous()
+        elif ssm_state_indices.ndim == 2 and ssm_state_indices.stride(1) != 1:
+            ssm_state_indices = ssm_state_indices.contiguous()
+    elif pla_layout:
         o_cuda = cuda_k_last(
             A_log,
             a.contiguous(),
