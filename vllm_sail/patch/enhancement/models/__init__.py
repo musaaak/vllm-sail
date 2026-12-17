@@ -39,6 +39,9 @@ Modules, and why each is import-on-install like the rest of the framework:
   can run the shape; upstream hard-wires the Triton one.
 * ``qwen4_exp_qsa_fp4`` — QSA indexer compressed key cache as MXFP4, scored by
   DeepGEMM's FP4 average MQA logits kernels.
+* ``qwen4_exp_qsa_shardq`` — opt-in zigzag row sharding of the QSA indexer's
+  prefill selection across the TP group; wraps the fp4 dispatch, so it must
+  import after ``qwen4_exp_qsa_fp4``.
 * ``step5_dsa_backend`` — admits SM 8.x PPU to Step5 DSA and runs upstream's
   Triton indexer scorer there, since PPU FlashInfer has no ``attn_scores``;
   resolves the region top-k to PPU DeepSelect or ``per_row``.
@@ -87,6 +90,7 @@ from vllm_sail.patch.enhancement.models import (
     qwen4_exp_mega_moe,  # noqa: F401
     qwen4_exp_qsa,  # noqa: F401
     qwen4_exp_qsa_fp4,  # noqa: F401
+    qwen4_exp_qsa_shardq,  # noqa: F401  (wraps fp4's dispatch; keep after it)
     step5_dsa_backend,  # noqa: F401
     step5_indexer_fp16,  # noqa: F401
     step5_mtp,  # noqa: F401

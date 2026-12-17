@@ -78,6 +78,7 @@ EXPECTED_MODULES = {
     "qwen4_exp_cutedsl",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",
+    "qwen4_exp_qsa_shardq",
     "step5_dsa_backend",
     "step5_indexer_fp16",
     "step5_mtp",
