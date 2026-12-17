@@ -48,6 +48,10 @@ Modules, and why each is import-on-install like the rest of the framework:
   indexer selects locally but updates its caches from global rows. Installs
   before the FA3/fp4 QSA patches so their module-level captures see the
   PCP-aware bodies.
+* ``qwen4_exp_pcp_qsa_prepare`` — Qwen4Exp QSA fused pre-indexer PCP kernel
+  (upstream PR #70326): local Q / global K in one launch with an optional
+  main prepare. Installs before the fp4 patch so its ``qsa_prepare`` capture
+  sees the PCP-aware wrapper; fp4 falls back to it under PCP.
 * ``qwen4_exp_qsa`` — route Qwen4Exp QSA through PPU FA3's CUDA kernel where it
   can run the shape; upstream hard-wires the Triton one.
 * ``qwen4_exp_qsa_fp4`` — QSA indexer compressed key cache as MXFP4, scored by
@@ -101,6 +105,7 @@ from vllm_sail.patch.enhancement.models import (
     qwen4_exp_pcp_worker,  # noqa: F401
     qwen4_exp_pcp,  # noqa: F401
     qwen4_exp_pcp_qsa,  # noqa: F401 (before the FA3/fp4 module-level captures)
+    qwen4_exp_pcp_qsa_prepare,  # noqa: F401 (before the fp4 qsa_prepare capture)
     qwen4_exp_qsa,  # noqa: F401
     qwen4_exp_qsa_fp4,  # noqa: F401
     step5_dsa_backend,  # noqa: F401

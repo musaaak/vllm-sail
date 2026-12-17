@@ -12,9 +12,9 @@ rows at global positions.
 
 Installs after ``qwen4_exp_pcp`` (model/state flow) and before the FA3 and
 fp4 QSA patches, whose module-level captures must see the PCP-aware bodies.
-The first milestone runs the unfused Triton path: the owner disables
-``use_fused_qsa_prepare`` under PCP until the fused pre-indexer kernel patch
-lands.
+The owner disables the fused main prepare under PCP (it writes local slots
+only); the indexer-only fused prepare runs over local Q / global K through
+the ``qwen4_exp_pcp_qsa_prepare`` kernel patch.
 """
 
 from __future__ import annotations
@@ -338,10 +338,12 @@ def indexer_forward(
     )
     projected_q = projected_q[:num_tokens]
     local_positions = positions[..., :num_tokens]
-    # The fused pre-indexer under PCP needs the key_positions kernel patch;
-    # until it lands the owner keeps use_fused_qsa_prepare False when
-    # use_pcp, so this stays the plain fused decision.
-    use_fused_indexer = attn.use_fused_qsa_prepare
+    # The owner keeps use_fused_qsa_prepare False under PCP (the main
+    # prepare has no global-slot writer); the indexer-only fused prepare
+    # runs over local Q / global K through the key_positions kernel patch.
+    use_fused_indexer = attn.use_fused_qsa_prepare or (
+        use_pcp and self.use_fused_pre_indexer
+    )
     q = None
     if not use_fused_indexer:
         q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
@@ -365,22 +367,36 @@ def indexer_forward(
     compressed_key_cache = self.compressed_key_cache.kv_cache
 
     main_outputs: tuple[torch.Tensor, torch.Tensor] | None = None
-    # PPU MODIFICATION: begin — use_fused_indexer alias (PR #70326).
+    # PPU MODIFICATION: begin — use_fused_indexer alias; the main prepare is
+    # optional so PCP can run the indexer-only fused launch (PR #70326).
     if use_fused_indexer:
-        # PPU MODIFICATION: end
-        if qkv is None or slot_mapping is None or main_kv_cache is None:
-            raise ValueError(
-                "fused QSA prepare requires qkv, slot_mapping and main_kv_cache"
+        main_kwargs = {}
+        if attn.use_fused_qsa_prepare:
+            if qkv is None or slot_mapping is None or main_kv_cache is None:
+                raise ValueError(
+                    "fused QSA prepare requires qkv, slot_mapping and main_kv_cache"
+                )
+            main_kv_cache = main_kv_cache.transpose(1, 2)
+            if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
+            main_kwargs = dict(
+                main_qkv=qkv[:num_tokens],
+                main_q_norm_weight=attn.q_norm.weight,
+                main_k_norm_weight=attn.k_norm.weight,
+                main_eps=attn.q_norm.variance_epsilon,
+                main_kv_cache=main_kv_cache,
+                main_slot_mapping=slot_mapping[:num_tokens],
+                main_k_scale=attn._k_scale_float,
+                main_v_scale=attn._v_scale_float,
+                main_nvfp4=attn.kv_cache_dtype == "nvfp4",
             )
+        # PPU MODIFICATION: end
         q = projected_q.new_empty(
             num_tokens,
             self.index_n_heads,
             self.index_head_dim,
             dtype=self.indexer_dtype,
         )
-        main_kv_cache = main_kv_cache.transpose(1, 2)
-        if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
         main_outputs = qsa_prepare(
             projected_q,
             raw_keys,
@@ -407,15 +423,11 @@ def indexer_forward(
                 if raw_key_state_cache.rope_position_cache is not None
                 else None
             ),
-            main_qkv=qkv[:num_tokens],
-            main_q_norm_weight=attn.q_norm.weight,
-            main_k_norm_weight=attn.k_norm.weight,
-            main_eps=attn.q_norm.variance_epsilon,
-            main_kv_cache=main_kv_cache,
-            main_slot_mapping=slot_mapping[:num_tokens],
-            main_k_scale=attn._k_scale_float,
-            main_v_scale=attn._v_scale_float,
-            main_nvfp4=attn.kv_cache_dtype == "nvfp4",
+            # PPU MODIFICATION: begin — global K positions under PCP; main
+            # kwargs only when the owner's fused prepare is on (PR #70326).
+            key_positions=global_positions if use_pcp else None,
+            **main_kwargs,
+            # PPU MODIFICATION: end
         )
     else:
         # Unfused reference path
@@ -749,8 +761,9 @@ def owner_init(
     # them take the separate kernels. The fused writer receives an fp8
     # pointer, which Triton cannot lower below sm_89.
     self.use_fused_qsa_prepare = (
-        # PPU MODIFICATION: begin — the fused pre-indexer under PCP lands
-        # with the key_positions kernel patch (PR #70326).
+        # PPU MODIFICATION: begin — the fused main prepare writes local
+        # slots only; PCP writes main K/V at global slots through the
+        # owner's gather path (PR #70326).
         not self.use_pcp
         # PPU MODIFICATION: end
         and self.use_fused_qk_norm_rope_gate

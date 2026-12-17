@@ -31,7 +31,9 @@ PPU as a whole. ZW-810E is sm80-class with no native FP8, so it has no FP4
 average kernels to call; every patch point below therefore tests the same
 ``is_ppu_15()`` predicate, because a cache laid out for one scorer and read by
 the other corrupts silently instead of raising. On 810E all six fall through to
-upstream, which is a bf16 compressed cache scored by Triton.
+upstream, which is a bf16 compressed cache scored by Triton. Prefill context
+parallelism also falls through to upstream on every chip: the PCP prepare
+patch writes flat bf16 rows, which no FP4 page layout can hold.
 
 FP8 is not offered as a fallback on 890P. A build there without DeepGEMM's FP4
 average entry points fails at model load rather than silently serving a slower
@@ -86,6 +88,20 @@ _FP8_REJECTED = (
 )
 
 
+# PPU MODIFICATION: begin — PCP keeps the upstream bf16 cache and Triton
+# scorer: the planar MXFP4 store has no PCP-aware writer, and the PCP
+# prepare patch (qwen4_exp_pcp_qsa_prepare) writes flat rows (PR #70326).
+def _pcp_active() -> bool:
+    config = get_current_vllm_config_or_none()
+    return (
+        config is not None
+        and config.parallel_config.prefill_context_parallel_size > 1
+    )
+
+
+# PPU MODIFICATION: end
+
+
 @patch(
     "vllm.models.qwen4_exp.common.qsa_indexer",
     "QSACompressedKeyCache.__init__",
@@ -114,7 +130,9 @@ def __init__(
     vllm_config,
     compress_ratio: int = 1,
 ) -> None:
-    if not is_ppu_15():
+    # PPU MODIFICATION: begin — PCP falls back to the bf16 cache (PR #70326).
+    if not is_ppu_15() or _pcp_active():
+        # PPU MODIFICATION: end
         # Upstream defines no subclass __init__, so this is plain inheritance.
         # ZW-810E lands here and keeps its bf16 cache and Triton scorer.
         _QSAIndexerCache.__init__(
@@ -158,7 +176,10 @@ def __init__(
 )
 def get_supported_kernel_block_sizes(cls, kv_cache_spec: KVCacheSpec | None = None) -> list[int | MultipleOf]:
     upstream = _upstream_block_sizes(kv_cache_spec)
-    if not is_ppu_15():
+    # PPU MODIFICATION: begin — PCP keeps the upstream block size
+    # (PR #70326).
+    if not is_ppu_15() or _pcp_active():
+        # PPU MODIFICATION: end
         return upstream
     if kv_cache_spec is not None and not isinstance(kv_cache_spec, MLAAttentionSpec):
         # The raw key ring is bf16 and never reaches an FP4 kernel.
@@ -176,7 +197,34 @@ def get_supported_kernel_block_sizes(cls, kv_cache_spec: KVCacheSpec | None = No
     return [MultipleOf(math.lcm(upstream[0].base, MXFP4_PAGE_ROWS_GRANULARITY * tokens_per_state))]
 
 
-@patch(
+def qsa_prepare(*args, **kwargs):
+    # PPU MODIFICATION: begin — PCP uses the PCP-aware upstream prepare
+    # (PR #70326).
+    if not is_ppu_15() or _pcp_active():
+        # PPU MODIFICATION: end
+        return _upstream_qsa_prepare(*args, **kwargs)
+    return _fp4_qsa_prepare(*args, **kwargs)
+
+
+# PPU MODIFICATION: begin — chains on the PCP prepare patch
+# (qwen4_exp_pcp_qsa_prepare), which installs first; __wrapped__ records the
+# capture for allow_wrapping, and the imperative install keeps this module as
+# the wrapper's __module__ (PR #70326).
+qsa_prepare.__wrapped__ = _upstream_qsa_prepare
+patch(
+    "vllm.models.qwen4_exp.nvidia.qsa_indexer",
+    "qsa_prepare",
+    reason=(
+        "Rebind the alias QSAIndexer imported at module scope, so the indexer "
+        "calls the MXFP4-aware prepare instead of the upstream one."
+    ),
+    remove_when=(
+        "upstream's _qsa_prepare_kernel takes the compressed cache's packed row "
+        "geometry as a parameter, so a planar MXFP4 store needs no copied body."
+    ),
+    allow_wrapping=True,
+)(qsa_prepare)
+patch(
     "vllm.models.qwen4_exp.nvidia.ops.qsa_prepare",
     "qsa_prepare",
     reason=(
@@ -189,23 +237,9 @@ def get_supported_kernel_block_sizes(cls, kv_cache_spec: KVCacheSpec | None = No
         "upstream's _qsa_prepare_kernel takes the compressed cache's packed row "
         "geometry as a parameter, so a planar MXFP4 store needs no copied body."
     ),
-)
-@patch(
-    "vllm.models.qwen4_exp.nvidia.qsa_indexer",
-    "qsa_prepare",
-    reason=(
-        "Rebind the alias QSAIndexer imported at module scope, so the indexer "
-        "calls the MXFP4-aware prepare instead of the upstream one."
-    ),
-    remove_when=(
-        "upstream's _qsa_prepare_kernel takes the compressed cache's packed row "
-        "geometry as a parameter, so a planar MXFP4 store needs no copied body."
-    ),
-)
-def qsa_prepare(*args, **kwargs):
-    if not is_ppu_15():
-        return _upstream_qsa_prepare(*args, **kwargs)
-    return _fp4_qsa_prepare(*args, **kwargs)
+    allow_wrapping=True,
+)(qsa_prepare)
+# PPU MODIFICATION: end
 
 
 @patch(
@@ -222,7 +256,9 @@ def qsa_prepare(*args, **kwargs):
     ),
 )
 def qsa_select_paged_decode(*args, **kwargs):
-    if not is_ppu_15():
+    # PPU MODIFICATION: begin — PCP keeps the Triton scorer (PR #70326).
+    if not is_ppu_15() or _pcp_active():
+        # PPU MODIFICATION: end
         return _upstream_select_paged_decode(*args, **kwargs)
     return _fp4_select_paged_decode(*args, **kwargs)
 
@@ -242,7 +278,9 @@ def qsa_select_paged_decode(*args, **kwargs):
     ),
 )
 def qsa_select_paged_prefill(*args, **kwargs):
-    if not is_ppu_15():
+    # PPU MODIFICATION: begin — PCP keeps the Triton scorer (PR #70326).
+    if not is_ppu_15() or _pcp_active():
+        # PPU MODIFICATION: end
         return _upstream_select_paged_prefill(*args, **kwargs)
     return _fp4_select_paged_prefill(*args, **kwargs)
 
@@ -262,6 +300,8 @@ def qsa_select_paged_prefill(*args, **kwargs):
     ),
 )
 def warmup_qsa_mqa_paged_decode(*args, **kwargs):
-    if not is_ppu_15():
+    # PPU MODIFICATION: begin — PCP keeps the Triton warmup (PR #70326).
+    if not is_ppu_15() or _pcp_active():
+        # PPU MODIFICATION: end
         return _upstream_warmup_paged_decode(*args, **kwargs)
     return _fp4_warmup_paged_decode(*args, **kwargs)

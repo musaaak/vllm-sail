@@ -78,6 +78,7 @@ EXPECTED_MODULES = {
     "qwen4_exp_cutedsl",
     "qwen4_exp_pcp",
     "qwen4_exp_pcp_qsa",
+    "qwen4_exp_pcp_qsa_prepare",
     "qwen4_exp_pcp_worker",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",

@@ -441,6 +441,19 @@ def test_scoring_wrappers_delegate_on_the_chip_generation(
     calls.clear()
     with _gate(qsa_fp4_patch, True):
         assert body() is None and calls == ["fp4"]
+    calls.clear()
+    # PCP (PR #70326) keeps upstream's prepare/scorer even on 890P: the PCP
+    # prepare patch writes flat bf16 rows, which no FP4 page layout holds.
+    pcp_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4)
+    )
+    with (
+        _gate(qsa_fp4_patch, True),
+        mock.patch.object(
+            qsa_fp4_patch, "get_current_vllm_config_or_none", lambda: pcp_config
+        ),
+    ):
+        assert body() is None and calls == ["upstream"]
 
 
 def test_wrappers_are_installed_on_every_target(qsa_fp4_patch):
@@ -536,6 +549,20 @@ def test_compressed_cache_init_publishes_an_mxfp4_row(qsa_fp4_patch, monkeypatch
     ):
         init(object(), **{**kwargs, "dtype": torch.float8_e4m3fn})
 
+    # PCP (PR #70326) keeps the upstream bf16 cache even on 890P.
+    pcp_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4)
+    )
+    with (
+        _gate(qsa_fp4_patch, True),
+        mock.patch.object(
+            qsa_fp4_patch, "get_current_vllm_config_or_none", lambda: pcp_config
+        ),
+    ):
+        init(object(), **kwargs, compress_ratio=4)
+    assert calls[-1]["head_size"] == 128
+    assert calls[-1]["dtype"] is torch.bfloat16
+
 
 def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
     import torch
@@ -572,7 +599,8 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
         config = SimpleNamespace(
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(indexer_compress_ratio=4)
-            )
+            ),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         )
         with (
             mock.patch.object(
@@ -585,6 +613,17 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
             assert block_sizes(None) == [MultipleOf(512)]
     with _gate(qsa_fp4_patch, False):
         assert block_sizes(compressed) == [MultipleOf(1)]
+    # PCP (PR #70326) keeps the upstream block size even on 890P.
+    pcp_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4)
+    )
+    with (
+        _gate(qsa_fp4_patch, True),
+        mock.patch.object(
+            qsa_fp4_patch, "get_current_vllm_config_or_none", lambda: pcp_config
+        ),
+    ):
+        assert block_sizes(compressed) == [MultipleOf(1)]
 
 
 def test_every_patch_point_gates_on_the_same_generation_predicate():
@@ -594,10 +633,11 @@ def test_every_patch_point_gates_on_the_same_generation_predicate():
     guards the other half. A cache laid out for the MXFP4 scorer and read by
     upstream's Triton one -- or the reverse -- corrupts silently instead of
     raising, so a bare ``is_ppu()`` left at any single site is worse than no
-    gate at all.
+    gate at all. PCP (PR #70326) joins the same predicate at every site: the
+    PCP prepare patch writes flat bf16 rows, which no FP4 page layout holds.
     """
     source = PATCH_FILE.read_text(encoding="utf-8")
-    assert source.count("if not is_ppu_15():") == 6
+    assert source.count("if not is_ppu_15() or _pcp_active():") == 6
     assert "current_platform" not in source
 
 
