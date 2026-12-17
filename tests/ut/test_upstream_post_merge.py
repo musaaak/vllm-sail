@@ -7896,6 +7896,7 @@ def test_canary_probe_resolves_immutable_targets(
             **os.environ,
             "SOURCE_DIR": str(REPO_ROOT),
             "GITHUB_OUTPUT": str(out),
+            "VERIFIED_PIN": _sha(8),
             "TARGET_SHA": target,
             "LAST_GREEN_SHA": last_green,
             "FALLBACK_GREEN_SHAS": fallback,
@@ -7909,7 +7910,7 @@ def test_canary_probe_resolves_immutable_targets(
         "expected": target,
         "candidate": "" if target == VERIFIED_PIN else target,
         "verified": VERIFIED_PIN,
-        "control_sha": last_green or VERIFIED_PIN,
+        "control_sha": last_green or _sha(8),
         "can_bisect": can_bisect,
     }
 
@@ -8274,6 +8275,7 @@ def _run_smoke_case(
         "GITHUB_SHA": "c" * 40,
         "GITHUB_OUTPUT": str(pub_out),
         "GITHUB_STEP_SUMMARY": str(pub_summary),
+        "VERIFIED_PIN": VERIFIED_PIN,
         "SELECTED_GEAR": "probe",
         "TARGET_SHA": "b" * 40,
         "RC_TAG": "",
@@ -9249,10 +9251,18 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         assert _read_json(fail_out)["status"] == "infra_error"
 
 
-@pytest.mark.parametrize("topic", [False, True])
+@pytest.mark.parametrize(
+    "topic,has_policy", [(False, True), (True, True), (True, False)]
+)
 def test_canary_reads_acceptance_and_pin_from_same_main_commit(
-    tmp_path, canary_jobs, topic
+    tmp_path, canary_jobs, topic, has_policy
 ):
+    route = canary_jobs["route"]
+    resolve = next(s["run"] for s in route["steps"] if s.get("id") == "pin")
+    assert route["outputs"]["sail_main_sha"] == "${{ steps.pin.outputs.sail_main_sha }}"
+    assert canary_jobs["cpu-fast-check"]["env"]["SAIL_MAIN_SHA"] == (
+        "${{ needs.route.outputs.sail_main_sha }}"
+    )
     check = next(
         s["run"]
         for s in canary_jobs["cpu-fast-check"]["steps"]
@@ -9269,26 +9279,102 @@ def test_canary_reads_acceptance_and_pin_from_same_main_commit(
     pin = Path(".github/vllm-main-verified.commit")
     policy = Path("scripts/ci/patch_drift_acceptance.json")
     (main / pin).write_text(VERIFIED_PIN)
-    (main / policy).write_text("[]")
-    sha = _commit(main, "verified")
+    if has_policy:
+        (main / policy).write_text('["reviewed"]')
+    verified_sha = _commit(main, "verified")
     checkout = tmp_path / "checkout"
     _git(tmp_path, "clone", "-q", str(main), str(checkout))
     (checkout / pin).write_text("b" * 40)
+    (checkout / policy).parent.mkdir(parents=True, exist_ok=True)
     (checkout / policy).write_text("unreviewed")
-    if topic:
-        sha = _commit(checkout, "proposed policy")
+    sha = _commit(checkout, "proposed policy") if topic else verified_sha
+    output = tmp_path / "output"
     subprocess.run(
-        ["bash", "-c", snippet],
+        ["bash", "-c", resolve],
         cwd=checkout,
         check=True,
         env={
             **os.environ,
             "GITHUB_SHA": sha,
+            "GITHUB_OUTPUT": str(output),
             "GITHUB_REF": "refs/heads/topic" if topic else "refs/heads/main",
         },
     )
-    assert (tmp_path / "out/verified.commit").read_text() == VERIFIED_PIN
-    assert (tmp_path / "out/acceptance.json").read_text() == "[]"
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert outputs["sail_main_sha"] == verified_sha
+    # The CPU job runs in a fresh checkout after main has moved on.
+    (main / pin).write_text("c" * 40)
+    (main / policy).write_text("new policy")
+    _commit(main, "advance main")
+    cpu = tmp_path / "cpu"
+    _git(tmp_path, "clone", "-q", "--depth=1", main.as_uri(), str(cpu))
+    subprocess.run(
+        ["bash", "-c", snippet],
+        cwd=cpu,
+        check=True,
+        env={
+            **os.environ,
+            "VERIFIED_PIN": outputs["verified_pin"],
+            "SAIL_MAIN_SHA": outputs["sail_main_sha"],
+            "GITHUB_REF": "refs/heads/topic" if topic else "refs/heads/main",
+        },
+    )
+    assert (tmp_path / "out/verified.commit").read_text().strip() == VERIFIED_PIN
+    assert _read_json(tmp_path / "out/acceptance.json") == (
+        ["reviewed"] if has_policy else []
+    )
+
+
+def test_canary_topic_pin_is_not_a_verified_control(tmp_path, canary_jobs):
+    upstream = _init_git_repo(tmp_path / "upstream")
+    pin = _commit_repo_file(upstream, "core.py", "v1", "verified")
+    proposed = _commit_repo_file(upstream, "core.py", "v2", "proposed")
+    main = _init_git_repo(tmp_path / "main")
+    (main / ".github").mkdir()
+    pin_path = ".github/vllm-main-verified.commit"
+    _commit_repo_file(main, pin_path, pin, "verified")
+    checkout = tmp_path / "checkout"
+    _git(tmp_path, "clone", "-q", str(main), str(checkout))
+    sha = _commit_repo_file(checkout, pin_path, proposed, "pin bump")
+    (checkout / "scripts/ci").mkdir(parents=True)
+    shutil.copy(post_merge.__file__, checkout / "scripts/ci")
+    shutil.copy(post_merge.DEFAULT_RELEASE_TAG_FILE, checkout / ".github")
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+        "GITHUB_SHA": sha,
+        "GITHUB_REF": "refs/heads/topic",
+        "GITHUB_OUTPUT": str(output),
+        "REQUESTED_GEAR": "probe",
+        "SCHEDULE_CRON": "",
+        "UPSTREAM_REF_OVERRIDE": proposed,
+        "LAST_GREEN_OVERRIDE": "",
+        "FORCE_PROBE": "false",
+        "PRIOR_CANARY_RUN_ID": "",
+    }
+    route = canary_jobs["route"]
+    for step in route["steps"]:
+        if step.get("id") in {"pin", "route"}:
+            script = step["run"].replace(
+                "https://github.com/vllm-project/vllm.git", upstream.as_uri()
+            )
+            subprocess.run(["bash", "-c", script], check=True, env=env, cwd=checkout)
+    result = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert result["run_cpu"] == "true"
+    assert result["last_green_sha"] == result["verified_pin"] == pin
+    assert proposed not in result["fallback_green_shas"]
+    assert route["outputs"]["verified_pin"] == "${{ steps.pin.outputs.verified_pin }}"
+    assert canary_jobs["cpu-fast-check"]["env"]["VERIFIED_PIN"] == (
+        "${{ needs.route.outputs.verified_pin }}"
+    )
+    publish = next(
+        s
+        for s in canary_jobs["publish-and-triage"]["steps"]
+        if s.get("id") == "publish"
+    )
+    assert publish["env"]["VERIFIED_PIN"] == "${{ needs.route.outputs.verified_pin }}"
+    assert "--verified-pin-file" in publish["run"]
 
 
 def test_canary_cpu_fast_check_shell_routes_dependency_and_wheel_failures(

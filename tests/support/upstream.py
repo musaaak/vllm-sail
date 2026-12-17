@@ -94,6 +94,15 @@ def module_file(
     return None, []
 
 
+def imported_module_name(root: Path, file: Path, node: ast.ImportFrom) -> str:
+    """Resolve a from-import relative to its enclosing package without importing."""
+    if not node.level:
+        return node.module or ""
+    package = file.relative_to(root).parts[:-1]
+    prefix = package[: len(package) - node.level + 1]
+    return ".".join((*prefix, node.module or "")).rstrip(".")
+
+
 def resolve_symbol(
     root: Path,
     dotted: str,
@@ -112,13 +121,7 @@ def resolve_symbol(
         return ResolvedSymbol(file, (), None)
     node: ast.AST | None = _module_names(file).get(rest[0])
     if isinstance(node, ast.ImportFrom):
-        module_parts = file.relative_to(root).with_suffix("").parts
-        imported_module = node.module or ""
-        if node.level:
-            package = module_parts[:-1]
-            imported_module = ".".join(
-                (*package[: len(package) - node.level + 1], *imported_module.split("."))
-            ).rstrip(".")
+        imported_module = imported_module_name(root, file, node)
         for alias in node.names:
             if (alias.asname or alias.name) == rest[0]:
                 imported = resolve_symbol(
