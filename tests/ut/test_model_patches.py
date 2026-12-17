@@ -76,6 +76,7 @@ EXPECTED_MODULES = {
     "qwen3_next",
     "qwen4_exp_mega_moe",
     "qwen4_exp_cutedsl",
+    "qwen4_exp_pcp_worker",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",
     "step5_dsa_backend",
