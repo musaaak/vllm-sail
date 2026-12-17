@@ -96,6 +96,42 @@ def test_conditional_alias_fingerprints(tmp_path, guard, fallback, result, chang
     assert (before != after) is changed
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["guard", "fallback", "fast", "alternate", "import", "ungated", "optional"],
+)
+def test_conditional_import_tracks_each_binding(tmp_path, change):
+    def source(name, changed):
+        root = tmp_path / name
+        package = root / "vllm"
+        package.mkdir(parents=True)
+        if change != "optional":
+            fast = int(changed and change == "fast")
+            (package / "fast.py").write_text(f"def run(): return {fast}\n")
+        slow = int(changed and change in {"fallback", "alternate", "optional"})
+        (package / "alternate.py").write_text(f"def run(): return {slow}\n")
+        guard = "not FLAG" if changed and change == "guard" else "FLAG"
+        fallback = "changed = slow"
+        if change == "alternate":
+            fallback = "from .alternate import run as changed"
+        if change == "import":
+            fallback = f"import {'bar' if changed else 'foo'} as changed"
+        binding = "from .fast import run as changed"
+        if change != "ungated" or changed:
+            binding = f"if {guard}:\n    {binding}\nelse:\n    {fallback}"
+        (package / "consumer.py").write_text(f"def slow(): return {slow}\n{binding}\n")
+        # A second re-export must also retain the consumer's guard and providers.
+        (package / "__init__.py").write_text("from .consumer import changed\n")
+        return root
+
+    before, after = drift._fingerprints(
+        [record("changed")], source("reference", False), source("candidate", True)
+    )
+    assert drift.evaluate_drift(after, before)["incremental_drifted"] == [
+        "vllm.changed"
+    ]
+
+
 def test_cli_uses_independent_pin_and_resolves_alias_source(
     revisions, tmp_path, monkeypatch, capsys
 ):
@@ -467,6 +503,28 @@ def test_legacy_cursor_migrates_per_target_only_after_a_successful_probe(
     assert report["incremental_drifted"] == [fresh]
     brief_cursor = {**cursor, "last_probe_record": None, "probe_history": []}
     assert check(mixed, brief_cursor, 1)["known_soft_drifted"] == [accepted]
+    revoked = post_merge.advance_cursor(
+        cursor,
+        verified_pin=pin,
+        selected_gear="rc_qualify",
+        target_sha=green,
+        status="fail",
+        cpu_status="fail",
+    )
+    assert revoked["last_cpu_green_sha"] == green
+    assert revoked["shared_cpu_failed_shas"] == [green]
+    assert check(unchanged, revoked, 1)["incremental_drifted"] == [accepted]
+    for malformed in (None, green, ["invalid"], [123]):
+        assert (
+            drift._accepted_cpu_revision(
+                {**cursor, "shared_cpu_failed_shas": malformed}
+            )
+            is None
+        )
+    assert (
+        drift._accepted_cpu_revision({**cursor, "shared_cpu_failed_shas": [mixed]})
+        == green
+    )
     rejected = advance(
         cursor, mixed, status="fail", hashes=report["opaque_fingerprints"]
     )
