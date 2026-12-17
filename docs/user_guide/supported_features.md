@@ -108,6 +108,37 @@ original placement. Requires `--moe-backend deep_gemm_mega_moe`,
 `num_redundant_experts=0`; DBO, context parallelism, sleep mode and
 routed-expert output are unsupported.
 
+### Qwen4Exp prefill context parallelism (experimental)
+
+`--prefill-context-parallel-size N` (PCP, `N >= 2`) splits each prefill request
+across `N` ranks for the text-only Qwen3.8-Flash-Next (`Qwen4Exp`) model,
+typically alongside expert parallelism. Each rank computes its local Q rows
+while every rank gathers the full global K/V and writes it into its own cache at
+global slots; the QSA indexer selects on the local batch but updates its
+raw/compressed key caches from the gathered global rows. Both the Triton and PPU
+FA3 QSA kernels run under PCP (FA3 is gated by the same PCP policy), and the
+GDN/PLE recurrent layers run once per global request.
+
+The first milestone is fail-closed: it requires `TP=1`, `DP=1`, `DCP=1`, eager
+execution (`cudagraph_mode=NONE`) and native BF16 weights and caches. Any other
+combination is rejected with a diagnostic rather than running untested:
+
+| Unsupported under PCP | Why |
+| --- | --- |
+| FP8 / FP4 / NVFP4 main KV cache, non-BF16 indexer cache | quantized gather/writer paths are not adapted |
+| Online quantization | the first milestone is native BF16 |
+| HiSparse index groups | the fused main prepare writes local slots only |
+| Speculative decoding, LoRA, dual batch overlap | not adapted |
+| Multimodal inputs | text-only; use `--language-model-only` |
+| PLE `cpu_offload` / `disk_offload` | global-row activation budget is not profiled |
+| `cudagraph_mode != NONE`, `TP/DP/DCP != 1` | outside the first milestone's scope |
+
+The Zhenwu M890 MXFP4 compressed-key scoring path falls back to the upstream
+BF16 indexer path whenever PCP is active. Record the exact checkpoint revision,
+PCP size, context length and SDK when reporting a successful PCP run; numerical
+and model-level validation on each target device is required before it is
+enabled by default.
+
 ## Selecting a backend
 
 See [Configuration](configuration.md) for runtime choices and defaults. Build

@@ -437,3 +437,175 @@ def test_path_matches_the_triton_kernel(num_kv_heads, num_heads, width, use_pref
         kind="attention",
         msg=f"FA3 and Triton QSA disagree (prefill={use_prefill}, kv={num_kv_heads})",
     )
+
+
+# PCP path level: a rank-local Q subset attends over the full globally-written
+# cache. The owner gathers global K/V and writes it at global slots before the
+# forward, so the kernel sees local Q rows whose positions are their global
+# logical positions within the request, against a block table covering the whole
+# request. This pins that contract (WP6's structural zero-change claim).
+PCP_CASES = [
+    pytest.param(1, 12, 67, True, id="tp2-w67-prefill"),
+    pytest.param(2, 24, 67, True, id="tp1-w67-prefill"),
+    pytest.param(2, 24, 2051, False, id="tp1-w2051-decode"),
+]
+
+
+@pytest.mark.parametrize("num_kv_heads,num_heads,width,use_prefill", PCP_CASES)
+def test_pcp_local_q_subset_over_global_cache(
+    num_kv_heads, num_heads, width, use_prefill
+):
+    num_requests = 2
+    global_rows_per_request = 6
+    global_num_tokens = num_requests * global_rows_per_request
+    seq_len = max(width + PAGE_SIZE, 2 * PAGE_SIZE)
+    blocks_per_request = -(-seq_len // PAGE_SIZE)
+    pages = num_requests * blocks_per_request
+
+    generator = torch.Generator(device="cpu").manual_seed(0x5A1)
+    packed = _packed_cache(pages, num_kv_heads, seed=3)
+    key_pool, value_pool = _flat_pools(packed)
+
+    order = torch.randperm(pages, generator=generator).tolist()
+    block_table = torch.tensor(
+        [
+            order[r * blocks_per_request : (r + 1) * blocks_per_request]
+            for r in range(num_requests)
+        ],
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    global_token_to_req = torch.div(
+        torch.arange(global_num_tokens, dtype=torch.int32, device=DEVICE),
+        global_rows_per_request,
+        rounding_mode="floor",
+    )
+
+    compress_ratio = 4
+    block_topk = (width - compress_ratio + 1) // compress_ratio
+    block_indices = torch.full((global_num_tokens, block_topk), -1, dtype=torch.int32)
+    per_request_positions = [
+        0,
+        compress_ratio - 1,
+        width // 2,
+        seq_len - 3,
+        seq_len - 2,
+        seq_len - 1,
+    ]
+    positions = per_request_positions * num_requests
+    absolute = torch.full((global_num_tokens, width), -1, dtype=torch.int32)
+    used_list = []
+    host_table = block_table.cpu()
+    for row, position in enumerate(positions):
+        complete, tail = divmod(position + 1, compress_ratio)
+        selected = torch.randperm(complete, generator=generator)[:block_topk]
+        block_indices[row, : len(selected)] = selected.to(torch.int32)
+        logical = [
+            int(block) * compress_ratio + offset
+            for block in selected
+            for offset in range(compress_ratio)
+        ]
+        logical.extend(
+            range(complete * compress_ratio, complete * compress_ratio + tail)
+        )
+        used_list.append(len(logical))
+        request_pages = host_table[row // global_rows_per_request]
+        for col, token in enumerate(logical):
+            page, offset = divmod(token, PAGE_SIZE)
+            absolute[row, col] = request_pages[page] * PAGE_SIZE + offset
+    block_indices = block_indices.to(DEVICE)
+    global_query_positions = torch.tensor(positions, device=DEVICE, dtype=torch.int64)
+
+    q = torch.randn(
+        global_num_tokens,
+        num_heads,
+        HEAD_DIM,
+        generator=generator,
+        device="cpu",
+        dtype=torch.float32,
+    ).to(device=DEVICE, dtype=torch.bfloat16)
+    gate = torch.randn(
+        global_num_tokens,
+        num_heads * HEAD_DIM,
+        generator=generator,
+        device="cpu",
+        dtype=torch.float32,
+    ).to(device=DEVICE, dtype=torch.bfloat16)
+
+    # This rank's local Q rows: a non-contiguous subset spanning both requests,
+    # carrying their global logical positions. The cache and block table stay
+    # full (every rank holds the gathered global K/V).
+    local_rows = torch.tensor([2, 5, 6, 9, 11], device=DEVICE, dtype=torch.long)
+    num_local = local_rows.numel()
+    local_q = q[local_rows]
+    local_gate = gate[local_rows]
+    local_indices = block_indices[local_rows]
+    local_positions = global_query_positions[local_rows]
+    local_token_to_req = global_token_to_req[local_rows]
+    local_absolute = absolute[local_rows]
+    local_used = [used_list[r] for r in local_rows.tolist()]
+
+    key_cache, value_cache = _split_packed(packed)
+    triton_out = torch.empty_like(local_q)
+    qsa_sparse_paged_attention(
+        local_q,
+        key_cache,
+        value_cache,
+        local_indices,
+        block_table,
+        local_token_to_req,
+        use_prefill,
+        triton_out,
+        output_gate=local_gate,
+        positions=local_positions,
+        compress_ratio=compress_ratio,
+    )
+
+    workspace = make_qsa_fa3_workspace(num_local, width, DEVICE)
+    fa3_out = torch.zeros_like(local_q)
+    qsa_fa3_sparse_attention(
+        local_q,
+        packed,
+        block_indices=local_indices,
+        positions=local_positions,
+        compress_ratio=compress_ratio,
+        block_table=block_table,
+        token_to_req=local_token_to_req,
+        output=fa3_out,
+        output_gate=local_gate,
+        head_size=HEAD_DIM,
+        scale=HEAD_DIM**-0.5,
+        workspace=workspace,
+    )
+    torch.cuda.synchronize()
+
+    golden = _golden(
+        local_q,
+        key_pool,
+        value_pool,
+        local_absolute.to(DEVICE),
+        local_used,
+        HEAD_DIM**-0.5,
+    )
+    gated = golden.to(torch.bfloat16).float() * torch.sigmoid(
+        local_gate.view(num_local, num_heads, HEAD_DIM).float()
+    )
+
+    ref.assert_close(
+        fa3_out,
+        gated,
+        kind="attention",
+        msg="FA3 QSA on a PCP local Q subset diverges from the fp32 golden",
+    )
+    ref.assert_close(
+        triton_out,
+        gated,
+        kind="attention",
+        msg="Triton QSA on a PCP local Q subset diverges from the fp32 golden",
+    )
+    ref.assert_close(
+        fa3_out,
+        triton_out,
+        kind="attention",
+        msg=f"FA3 and Triton QSA disagree under PCP (prefill={use_prefill})",
+    )
