@@ -348,6 +348,8 @@
   "vllm.models.glm5next.nvidia.sparse_indexer.SparseAttnIndexerKpool.forward_ppu": "additive",
   "vllm.models.glm5next.nvidia.sparse_indexer.fp8_fp4_mqa_logits": "c860e39bf8a1ebaa0900fa2b60b10451c7ed565607f673ca28b398b31a081180",
   "vllm.models.glm5next.nvidia.sparse_indexer.fp8_fp4_paged_mqa_logits": "65f41f566351c85fbb83c5af62835d66ab5a7e144d414d07f47c6eb3387ecdb2",
+  "vllm.models.hy_v4_flash.nvidia.attention.HYV4FlashAttention.__init__": "225907252f0b178f0ef5141415e425513ca23bfae288086751a4aac001de8743",
+  "vllm.models.hy_v4_flash.nvidia.compressed_indexer.FlashCompressedIndexer.forward": "db4877c8be74457fb423ba3a85fdd0456aeff375b5bac9ee1251100839e81653",
   "vllm.models.kimi_k3.common.dsa_cache.SelfAddressedMLASpec.from_spec": "d468eae8cb66ede245bb368c550a527194c1ff27b69c383a419cecad8708f0f7",
   "vllm.models.kimi_k3.common.dsa_cache.dsa_indexer_uses_fp4": "2755d163d4bd504d280a3faf2556042a26ec3e38fd140bb7342f15efdcf90dea",
   "vllm.models.kimi_k3.nvidia.dsa.low_latency_linear": "7f2b543ee6b42c4ab39aba179ca859a524f79d19e395ce37fb6827d1c88c651a",

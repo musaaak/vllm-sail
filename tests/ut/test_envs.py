@@ -698,17 +698,16 @@ def test_env_specs_cover_all_variables_and_match_defaults() -> None:
         assert spec.getter() == expected
 
 
-def test_environment_variables_doc_is_up_to_date() -> None:
+def test_environment_reference_covers_all_declared_variables(monkeypatch) -> None:
     from tools import render_env_docs
 
-    doc_path = (
-        Path(__file__).parents[2] / "docs" / "user_guide" / "environment_variables.md"
-    )
-    assert doc_path.is_file(), (
-        "docs/user_guide/environment_variables.md is missing; regenerate with: "
-        f"{render_env_docs.REGENERATE_COMMAND}"
-    )
-    assert doc_path.read_text(encoding="utf-8") == render_env_docs.render(), (
-        "docs/user_guide/environment_variables.md is out of date; regenerate with: "
-        f"{render_env_docs.REGENERATE_COMMAND}"
-    )
+    rendered = render_env_docs.render()
+    rows = [
+        line.split(" | ", 2)[0]
+        for line in rendered.splitlines()
+        if line.startswith("| `")
+    ]
+    assert sorted(rows) == sorted(f"| `{name}`" for name in envs.environment_specs)
+    for name in envs.environment_specs:
+        monkeypatch.setenv(name, "local-value-must-not-be-published")
+    assert render_env_docs.render() == rendered

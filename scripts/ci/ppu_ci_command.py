@@ -21,17 +21,19 @@ MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
 WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
+REUSE_LAUNCHERS = ".github/vllm-main-verified.commit .github/workflows/_ppu-upstream-reuse.yaml .github/workflows/ppu-build-and-test.yaml .github/workflows/ppu-pr-ci.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_ci_deps.sh scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_image_stack.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_reuse_runner.py scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_upstream_reuse.py scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_wheel_manifest.py".split()
+REUSE_MODULE = re.compile(r"tests/upstream_reuse/modules/[a-z][a-z0-9_]*\.json")
 CI_REUSE_FILES = set(
-    f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py tests/upstream_reuse/REUSE_MANIFEST.toml tests/upstream_reuse/test_reuse_direct.py tests/upstream_reuse/test_reuse_adapted.py".split()
-)
+    f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml".split()
+).union(REUSE_LAUNCHERS)
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
 SKIP_PPU_PREFIXES = tuple(
     "docs/ .github/ISSUE_TEMPLATE/ LICENSES/ .agents/ tests/ut/fixtures/".split()
 )
 SKIP_PPU_FILES = {
-    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/recipe-validate.yaml .github/workflows/ut.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
-    *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
-    *"tests/ut/test_build_gate.py tests/ut/test_build_ppu_pipeline.py tests/ut/test_e2e_ppu_pipeline.py tests/ut/test_envs.py tests/ut/test_gsm8k_readiness.py tests/ut/test_maintenance_tools.py tests/ut/test_model_checkpoint_resolution.py tests/ut/test_model_generation_sanity.py tests/ut/test_model_golden_identity.py tests/ut/test_model_sanity_runner.py tests/ut/test_nightly_wheels_workflow.py tests/ut/test_perf_baseline_cv.py tests/ut/test_ppu_ci_command.py tests/ut/test_ppu_ci_workflows.py tests/ut/test_ppu_notify_summary.py tests/ut/test_ppu_ops_pipeline.py tests/ut/test_ppu_ops_runner.py tests/ut/test_ppu_ops_select.py tests/ut/test_ppu_pr_nightly.py tests/ut/test_ppu_recipe_provenance.py tests/ut/test_ppu_runtime_container.py tests/ut/test_ppu_sanity.py tests/ut/test_ppu_wheel_manifest.py tests/ut/test_pytest_collection.py tests/ut/test_upgrade_sampling.py tests/ut/test_upstream_post_merge.py tests/ut/test_upstream_reuse_harness.py".split(),
+    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/publish-public-wiki.yaml .github/workflows/recipe-validate.yaml .github/workflows/ut.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
+    *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py scripts/ci/public_docs.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tests/upstream_reuse/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
+    *"tests/ut/test_build_gate.py tests/ut/test_build_ppu_pipeline.py tests/ut/test_e2e_ppu_pipeline.py tests/ut/test_envs.py tests/ut/test_gsm8k_readiness.py tests/ut/test_maintenance_tools.py tests/ut/test_model_checkpoint_resolution.py tests/ut/test_model_generation_sanity.py tests/ut/test_model_golden_identity.py tests/ut/test_model_sanity_runner.py tests/ut/test_nightly_wheels_workflow.py tests/ut/test_perf_baseline_cv.py tests/ut/test_ppu_ci_command.py tests/ut/test_ppu_ci_workflows.py tests/ut/test_ppu_notify_summary.py tests/ut/test_ppu_ops_pipeline.py tests/ut/test_ppu_ops_runner.py tests/ut/test_ppu_ops_select.py tests/ut/test_ppu_pr_nightly.py tests/ut/test_ppu_recipe_provenance.py tests/ut/test_ppu_runtime_container.py tests/ut/test_ppu_sanity.py tests/ut/test_ppu_wheel_manifest.py tests/ut/test_public_docs.py tests/ut/test_pytest_collection.py tests/ut/test_upgrade_sampling.py tests/ut/test_upstream_post_merge.py tests/ut/test_ppu_upstream_reuse.py".split(),
 }
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 TITLE = re.compile(
@@ -594,21 +596,20 @@ class Controller:
         if len(cjson.encode("utf-8")) > MAX_CHANGED_FILES_JSON_BYTES:
             cjson = ""
         run_all = not skip and not cjson
-        fdir = "tests/upstream_reuse/config_fixtures/"
-        lnch = "scripts/ci/ppu_upstream_reuse.sh"
-        rm = "tests/upstream_reuse/REUSE_MANIFEST.toml"
+
+        def trusted_reuse_launchers():
+            source = self.tree_entries(h)
+            trusted = self.tree_entries(self.env["GITHUB_SHA"])
+            return all(
+                source[p] == trusted[p] and source[p][0] in ("100644", "100755")
+                for p in REUSE_LAUNCHERS
+            )
+
         upstream_reuse_only = bool(
             cjson
             and pr["base"]["ref"] == self.default_branch
-            and all(
-                p == rm or (p.startswith(fdir) and p.endswith(".json")) for p in paths
-            )
-            and best_effort(
-                lambda: (
-                    self.tree_entries(h)[lnch]
-                    == self.tree_entries(self.env["GITHUB_SHA"])[lnch]
-                )
-            )
+            and all(REUSE_MODULE.fullmatch(path) for path in paths)
+            and best_effort(trusted_reuse_launchers)
         )
         reused = None if skip else best_effort(lambda: self.reusable_wheels(h))
         mode, build, source = ("skip", "", "") if skip else (reused or ("none", "", ""))

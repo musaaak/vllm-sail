@@ -1658,7 +1658,7 @@ def is_ppu_15() -> bool:
 # performs a trial importlib.import_module(), which Dynamo refuses to trace
 # (importlib is a skip directory), and a cold capability probe is equally
 # untraceable. A first evaluation inside the capture region therefore aborts
-# serving with "Attempted to call function marked as skipped" (Aone 89448383).
+# serving with "Attempted to call function marked as skipped".
 # Plain bool constants keep the traced predicate free of graph breaks; both
 # probes fail closed so an early import (platform not yet PPU-aware, no
 # device) only disables the DeepGEMM path, never breaks eager execution.

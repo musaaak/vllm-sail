@@ -62,6 +62,11 @@
         "test_ids": ["gdn-prefill"]
       },
       {
+        "id": "hy4-flash-python",
+        "paths": ["vllm_sail/patch/enhancement/models/hy_v4_flash.py"],
+        "test_ids": ["hy4-flash"]
+      },
+      {
         "id": "kda-python",
         "paths": ["vllm_sail/attention/pla_kda.py", "vllm_sail/patch/enhancement/attention/kda.py"],
         "test_ids": ["kda"]
@@ -117,6 +122,11 @@
         "id": "step5-uniform-router-python",
         "paths": ["vllm_sail/registry/simulated_router.py", "vllm_sail/patch/_upstream/simulated_router_graphs.py", "vllm_sail/patch/enhancement/simulated_router_graphs.py"],
         "test_ids": ["step5-uniform-router"]
+      },
+      {
+        "id": "inkling2-python",
+        "paths": ["vllm_sail/models/inkling2/__init__.py", "vllm_sail/models/inkling2/contracts.py", "vllm_sail/models/inkling2/quant_config.py", "vllm_sail/models/inkling2/model.py", "vllm_sail/models/inkling2/moe.py", "vllm_sail/models/inkling2/linear.py", "vllm_sail/models/inkling2/attention.py", "tests/e2e/conftest.py"],
+        "test_ids": ["inkling2-core", "inkling2-moe", "inkling2-linear"]
       }
     ]
   },
@@ -132,6 +142,7 @@
     {"id": "fork-quantization", "test": "tests/e2e/test_fork_quantization.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_fused_norm_matches_native_then_quantize": ["ppu15"]}},
     {"id": "gdn-decode", "test": "tests/e2e/gdn/test_gdn_pla_decode.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "gdn-prefill", "test": "tests/e2e/gdn/test_gdn_pla_prefill.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.prefill.flashqla", "pla.prefill.flashqla.ops", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "hy4-flash", "test": "tests/e2e/test_hy_v4_flash.py", "boards": ["ppu15"], "requires": ["deep_gemm", "flash_mla", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "kda", "test": "tests/e2e/gdn/test_kda.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode.kda", "pla.prefill.flashkdapro", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "indexer-int8-cache", "test": "tests/e2e/test_indexer_int8_cache.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "kimi-mla", "test": "tests/e2e/tier_b/test_kimi_k3.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
@@ -139,6 +150,9 @@
     {"id": "minimax", "test": "tests/e2e/tier_b/test_minimax_m3.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_sparse_full_fp8_index": ["ppu15"]}},
     {"id": "mxfp4-prepare", "test": "tests/e2e/test_mxfp4_prepare.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "mxfp8-emulation", "test": "tests/e2e/test_mxfp8_emulation.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "inkling2-core", "test": "tests/e2e/test_inkling2.py", "boards": ["ppu15"], "requires": ["compressed_tensors", "deep_gemm", "flash_attn", "flash_attn_3", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "inkling2-moe", "test": "tests/e2e/test_inkling2_moe.py", "boards": ["ppu15"], "requires": ["compressed_tensors", "deep_gemm", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "inkling2-linear", "test": "tests/e2e/test_inkling2_linear.py", "boards": ["ppu15"], "requires": ["compressed_tensors", "deep_gemm", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "numeric-acext-moe", "test": "tests/e2e/kernels/test_acext_moe_numeric.py", "boards": ["ppu10"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "numeric-deepgemm", "test": "tests/e2e/kernels/test_deepgemm_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["deep_gemm", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_fp8_deepgemm_kernel_rejected_on_810e": ["ppu10"], "test_fp8_linear_kernel_selection_and_numerics": ["ppu15"], "test_m_grouped_fp4_gemm_nt_nopad": ["ppu15"], "test_w8a8_fp8_dense_blockwise": ["ppu15"], "test_w8a8_fp8_dense_channelwise": ["ppu15"]}},
     {"id": "numeric-flash-attn", "test": "tests/e2e/kernels/test_flash_attn_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["flash_attn", "flash_attn_3", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_fp8_operands_with_descales_match_dequantised_golden": ["ppu15"]}},

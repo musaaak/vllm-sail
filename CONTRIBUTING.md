@@ -131,15 +131,16 @@ selects the remaining source, runtime and device tests with the exact upstream
 checkout prepared. The selections do not overlap and together cover the UT
 directory.
 
-For PRs targeting the default branch, a complete diff limited to
-`tests/upstream_reuse/REUSE_MANIFEST.toml` and JSON fixtures under
-`tests/upstream_reuse/config_fixtures/` selects only the upstream reuse test lane
-in `PPU CI`.
-That lane checks the harness and runs strict upstream reuse on M890 with
-verified wheels. The PR head must use the same reuse launcher as the
-default-branch executor. A different or unverifiable launcher keeps the regular
-CI selection. A missing or incomplete diff uses the full PR CI path.
-`ready-run-all-tests` requests the full path and all runnable Fast Sanity policies.
+[Upstream reuse](tests/upstream_reuse/README.md) runs whole pytest files from the
+verified upstream pin. Ordinary PRs run the important modules plus any modules
+with changed inventories. A complete default-branch PR diff limited to
+`tests/upstream_reuse/modules/*.json` runs only the changed modules and skips
+the other PPU lanes. This shortcut requires matching, trusted launchers.
+An unverifiable diff, a changed reuse framework, a workflow change or
+`ready-run-all-tests` selects every module. The independent `CPU UT` check
+remains required. The main Nightly schedule and bot dispatches of `recipe:all`
+targeting `main` run every module with wheels from that run. Prebuilt runs
+skip reuse.
 
 Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or model tests on
 existing builds.
@@ -153,7 +154,7 @@ a repository maintainer can add the `ci-preview` label to opt the PR into the
 use the trusted default-branch `/ci` executor.
 
 The preview route uses the PR merge commit for workflow definitions and source,
-publishes its own wheel artifact, and runs pin UT and Recipe Fast Sanity.
+publishes its own wheel artifact, and runs pin UT, Recipe Fast Sanity and upstream reuse.
 Formal `/ci run` keeps its full-artifact reuse path when both wheels and the CI
 inputs match.
 

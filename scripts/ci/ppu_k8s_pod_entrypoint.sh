@@ -152,10 +152,6 @@ if [[ ! "${PPU_CI_DEVICE_COUNT}" =~ ^[1-9][0-9]?$ ]] ||
     echo "PPU_CI_DEVICE_COUNT must be between 1 and ${max_device_count}" >&2
     exit 2
 fi
-if [[ "${mode}" == "upstream-reuse" && "${PPU_CI_DEVICE_COUNT}" != "1" ]]; then
-    echo "upstream-reuse requires exactly one M890 device" >&2
-    exit 2
-fi
 [[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" =~ ^(true|false)$ ]] || {
     echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2
     exit 2
@@ -622,6 +618,7 @@ case "${mode}" in
         export REUSE_CHECKPOINT_ROOT="${checkpoint_root}"
         export VLLM_SOURCE_ROOT="${upstream_dir}"
         export REUSE_RESULTS_DIR="${artifacts_dir}/reuse"
+        export REUSE_CARDS="${PPU_CI_DEVICE_COUNT}"
         export TESTED_SAIL_COMMIT="${PPU_CI_SOURCE_SHA}"
         bash "${source_dir}/scripts/ci/ppu_upstream_reuse.sh"
         ;;

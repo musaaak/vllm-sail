@@ -17,6 +17,7 @@ from types import MethodType
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers import utils as _utils
+from vllm.model_executor.layers import vocab_parallel_embedding as _vocab_embedding
 from vllm.models.kimi_k3.nvidia import low_latency_gemm as _low_latency_gemm
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -228,3 +229,29 @@ def install_step5_dense():
 
 
 install_step5_dense()
+
+
+_original_vocab_embedding_init = _vocab_embedding.VocabParallelEmbedding.__init__
+
+
+@patch(
+    _vocab_embedding.__name__,
+    "VocabParallelEmbedding.__init__",
+    reason=(
+        "PPU's CUDA identity enables fused vocab embedding, whose native path "
+        "causes HGGC invalid argument on M890; retain the upstream mask, gather "
+        "and all-reduce path on M890."
+    ),
+    remove_when="M890 PPU fused embedding passes output and subsequent-operation validation.",
+)
+@wraps(_original_vocab_embedding_init)
+def vocab_parallel_embedding_init(self, *args, **kwargs):
+    _original_vocab_embedding_init(self, *args, **kwargs)
+    # PPU MODIFICATION: begin
+    if (
+        self.use_fused_embedding
+        and current_platform.is_ppu()
+        and current_platform.is_device_capability((8, 9))
+    ):
+        self.use_fused_embedding = False
+    # PPU MODIFICATION: end

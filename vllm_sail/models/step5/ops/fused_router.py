@@ -170,28 +170,15 @@ def _reduce_router_kernel(
         keys = tl.where(mask, keys, 0)
         selected = tl.topk(keys, 8)
         indices = (511 - selected.to(tl.uint32)).to(tl.int32)
-        ordered = (selected >> 32).to(tl.uint32)
-        bits = tl.where((ordered & 0x80000000) != 0, ordered ^ 0x80000000, ~ordered).to(
-            tl.uint32
-        )
-        selected_scores = bits.to(tl.float32, bitcast=True)
-        weights = selected_scores - tl.load(bias_ptr + indices).to(tl.float32)
-        total = tl.sum(weights, axis=0)
     else:
-        weights = tl.zeros((8,), tl.float32)
         indices = tl.zeros((8,), tl.int32)
-        total = 0.0
         for k in tl.static_range(8):
-            score, index = tl.max(scores, axis=0, return_indices=True)
-            if source_rows_ptr is None:
-                weight = score - tl.load(bias_ptr + index).to(tl.float32)
-                weights = tl.where(ks == k, weight, weights)
-                total += weight
+            _, index = tl.max(scores, axis=0, return_indices=True)
             indices = tl.where(ks == k, index, indices)
             scores = tl.where(experts == index, -float("inf"), scores)
+    weights = tl.gather(probs, indices, 0)
+    total = tl.sum(weights, axis=0)
     if source_rows_ptr is not None:
-        weights = tl.gather(probs, indices, 0)
-        total = tl.sum(weights, axis=0)
         tl.store(source_rows_ptr + row * 8 + ks, ks * tl.num_programs(0) + row)
     if RENORMALIZE:
         if PARALLEL_TOPK:

@@ -2,7 +2,7 @@ name: PPU accuracy nightly
 
 # Run Recipe model_sanity against the selected commit and its wheels (or an
 # explicitly selected prebuilt image). Scheduled Recipe Nightly also runs
-# lightweight performance regression.
+# lightweight performance regression and all upstream reuse modules on main.
 # Recipe jobs request their board and device count from the cluster; a missing
 # golden is not a passing gate.
 
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       models:
-        description: "Recipe model_sanity: recipe:all (default), recipe:<slug1,slug2>, or light_perf:<slug>"
+        description: "Recipe model_sanity: recipe:all (default), recipe:<slug1,slug2>, light_perf:<slug>, or upstream_reuse"
         required: false
         default: ""
         type: string
@@ -137,6 +137,7 @@ jobs:
       recipe_810e_matrix: ${{ steps.select.outputs.recipe_810e_matrix }}
       run_recipe_810e: ${{ steps.select.outputs.run_recipe_810e }}
       full_run: ${{ steps.select.outputs.full_run }}
+      run_reuse: ${{ steps.select.outputs.run_reuse }}
       light_perf_models: ${{ steps.select.outputs.light_perf_models }}
       target_sha: ${{ steps.select.outputs.target_sha }}
       version: ${{ steps.version.outputs.version }}
@@ -299,6 +300,9 @@ jobs:
           SCHEDULED_LIGHT_PERF_ENABLED: "true"
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
           VERIFIED_TARGET_SHA: ${{ steps.verify_target.outputs.target_sha }}
+          SCHEDULED_REUSE: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          IMAGE_OVERRIDE: ${{ inputs.image_tag || inputs.image_digest }}
         run: |
           target_sha="$(git -c safe.directory="$PWD" rev-parse HEAD)"
           [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]]
@@ -348,6 +352,14 @@ jobs:
                   sys.exit(f"Light perf policy is unavailable for the selected target_ref: {error}")
               return ",".join(entry["key"] for entry in matrix["include"])
 
+          if requested == "upstream_reuse":
+              if skip_wheel_build or os.environ.get("IMAGE_OVERRIDE"):
+                  sys.exit("Upstream reuse requires the configured PR runtime image and wheels from this run")
+              with output.open("a", encoding="utf-8") as handle:
+                  handle.write(f"target_sha={target_sha}\nfull_run=false\nlight_perf_models=\nrun_reuse=true\n")
+                  write_recipe_matrices(handle, {"include": []})
+              sys.exit(0)
+
           if requested.startswith("light_perf:"):
               model = requested.removeprefix("light_perf:").strip()
               if not model or model == "all" or "," in model:
@@ -362,6 +374,16 @@ jobs:
                   write_recipe_matrices(handle, {"include": []})
               sys.exit(0)
 
+          # The Nightly bot dispatches recipe:all with a Recipe image override.
+          # Reuse consumes this build's wheels in the configured PR runtime.
+          bot_reuse = (
+              os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+              and os.environ.get("GITHUB_ACTOR", "").endswith("[bot]")
+              and os.environ.get("GITHUB_REF") == "refs/heads/main"
+              and os.environ.get("TARGET_REF", "") in ("", "main", "refs/heads/main")
+              and requested == "recipe:all"
+              and not skip_wheel_build
+          )
           if not requested:
               requested = "recipe:all"
           if not requested.startswith("recipe:"):
@@ -389,6 +411,8 @@ jobs:
               handle.write(f"target_sha={target_sha}\n")
               handle.write(f"full_run={full_run}\n")
               handle.write(f"light_perf_models={selected_light_perf}\n")
+              run_reuse = os.environ.get("SCHEDULED_REUSE") == "true" or bot_reuse
+              handle.write(f"run_reuse={str(run_reuse).lower()}\n")
               write_recipe_matrices(handle, recipe_matrix, explicit=requested != "recipe:all")
           PY
 
@@ -479,20 +503,33 @@ jobs:
           TRUSTED_REL: ${{ steps.workspace.outputs.trusted_rel }}
         run: |
           : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
-          for rel in "${TRUSTED_REL:-}"; do
-            [[ -n "$rel" ]] || continue
-            if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
-              echo "::warning::Skipping unexpected checkout path." >&2
-              continue
-            fi
-            target="${GITHUB_WORKSPACE}/${rel}"
-            if [[ -d "$target" && ! -L "$target" ]]; then
-              chmod -R u+w -- "$target" 2>/dev/null || true
-            fi
-            if [[ -e "$target" || -L "$target" ]]; then
-              rm -rf -- "$target"
-            fi
-          done
+          rel="${TRUSTED_REL:-}"
+          [[ -n "$rel" ]] || exit 0
+          if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
+            echo "::warning::Skipping unexpected checkout path." >&2
+            exit 0
+          fi
+          target="${GITHUB_WORKSPACE}/${rel}"
+          if [[ -d "$target" && ! -L "$target" ]]; then
+            chmod -R u+w -- "$target" 2>/dev/null || true
+          fi
+          if [[ -e "$target" || -L "$target" ]]; then
+            rm -rf -- "$target"
+          fi
+
+  upstream-reuse:
+    name: Upstream reuse
+    needs: [select, build]
+    if: >-
+      ${{ needs.select.result == 'success' && needs.build.result == 'success' &&
+      needs.select.outputs.run_reuse == 'true' && !inputs.skip_wheel_build }}
+    uses: ./.github/workflows/_ppu-upstream-reuse.yaml
+    with:
+      pr_head_sha: ${{ needs.select.outputs.target_sha }}
+      wheel_source_sha: ${{ needs.select.outputs.target_sha }}
+      build_run_id: ${{ github.run_id }}
+      ready_epoch: ${{ needs.build.outputs.ready_epoch }}
+      scope: all
 
   recipe-model-sanity:
     name: Recipe model sanity & micro-E2E
@@ -571,7 +608,7 @@ jobs:
 
   notify-summary:
     name: Notify Nightly summary
-    needs: [select, build, resolve-image, recipe-model-sanity, recipe-model-sanity-810e, recipe-light-perf]
+    needs: [select, build, resolve-image, recipe-model-sanity, recipe-model-sanity-810e, recipe-light-perf, upstream-reuse]
     if: >-
       always() && !cancelled() &&
       github.repository == 'vllm-project/vllm-sail' &&
@@ -634,6 +671,14 @@ jobs:
           pattern: ppu-recipe-light_perf-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ppu-notify-artifacts
 
+      - name: Fetch upstream reuse summary
+        if: steps.configured.outputs.enabled == 'true' && needs.select.outputs.run_reuse == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: reuse-summary-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/ppu-notify-artifacts
+
       - name: Ensure gh CLI
         if: steps.configured.outputs.enabled == 'true'
         run: |
@@ -670,6 +715,7 @@ jobs:
           NOTIFY_BUILD_RESULT: ${{ needs.build.result }}
           NOTIFY_SKIP_BUILD: ${{ inputs.skip_wheel_build == true }}
           NOTIFY_IMAGE_RESULT: ${{ needs.resolve-image.result }}
+          NOTIFY_REUSE_RESULT: ${{ needs.select.outputs.run_reuse == 'true' && needs.upstream-reuse.result || '' }}
           NOTIFY_RECIPE_RESULT: ${{ needs.recipe-model-sanity.result }}
           NOTIFY_LIGHT_PERF_MODELS: ${{ needs.select.outputs.light_perf_models }}
           NOTIFY_RECIPE_MATRIX: ${{ needs.select.outputs.recipe_matrix }}

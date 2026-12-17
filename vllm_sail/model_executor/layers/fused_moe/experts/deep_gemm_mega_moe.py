@@ -55,16 +55,20 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         prefix="",
         l2_input_scale=None,
         post_expert_norm_eps=None,
+        mma_type=None,
     ):
         if post_expert_norm_eps is not None:
             raise NotImplementedError(
                 "SAIL MegaMoE does not support fused post-expert norm."
             )
-        if (
-            weight_format == MEGA_MOE_MXFP4
-            and resolve_expert_dtype(vllm_config) == "int8"
-        ):
-            weight_format = MEGA_MOE_INT8_CHANNELWISE
+        # GLM passes an explicit MMA for native MXFP4 checkpoints. Only
+        # infer the INT8 alias for callers using the upstream FP4 default.
+        if weight_format == MEGA_MOE_MXFP4 and mma_type is None:
+            expert_dtype = resolve_expert_dtype(vllm_config)
+            if expert_dtype == "int8":
+                weight_format = MEGA_MOE_INT8_CHANNELWISE
+            elif expert_dtype != "fp4":
+                raise ValueError("MXFP4 MegaMoE requires expert_dtype=fp4 or int8.")
         if weight_format == MEGA_MOE_INT8_CHANNELWISE:
             if vllm_config.parallel_config.enable_eplb:
                 raise ValueError("SAIL INT8 MegaMoE does not yet support EPLB.")
@@ -72,11 +76,11 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         elif weight_format == MEGA_MOE_FP8_CHANNELWISE:
             self.mma_type = "fp8xfp8"
         elif weight_format == MEGA_MOE_MXFP4:
-            # INT8 uses the same upstream fp4 admission but retains distinct weight and kernel formats.
-            expert_dtype = resolve_expert_dtype(vllm_config)
-            if expert_dtype not in ("fp4", "int8"):
-                raise ValueError("MXFP4 MegaMoE requires expert_dtype=fp4 or int8.")
-            self.mma_type = mma_type_for_expert_dtype(expert_dtype)
+            self.mma_type = (
+                mma_type_for_expert_dtype("fp4") if mma_type is None else mma_type
+            )
+            if self.mma_type not in ("fp4xfp4", "fp8xfp4", "bf16xfp4"):
+                raise ValueError("MXFP4 MegaMoE requires an FP4 weight MMA mode.")
         else:
             raise ValueError(
                 f"Unsupported SAIL MegaMoE weight format: {weight_format}."
@@ -85,12 +89,16 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         self._kernel_kwargs = mega_moe_kernel_kwargs(
             self.mma_type, activation, fast_math
         )
-        max_local_experts = 127 if self.mma_type == "bf16xfp4" else 128
-        if num_local_experts > max_local_experts:
-            raise ValueError(
-                f"SAIL MegaMoE {self.mma_type} supports at most "
-                f"{max_local_experts} local experts per EP rank."
-            )
+        if self.mma_type == "fp4xfp4":
+            if num_experts > 2048:
+                raise ValueError("SAIL W4A4 MegaMoE supports at most 2048 experts.")
+        else:
+            max_local_experts = 127 if self.mma_type == "bf16xfp4" else 128
+            if num_local_experts > max_local_experts:
+                raise ValueError(
+                    f"SAIL MegaMoE {self.mma_type} supports at most "
+                    f"{max_local_experts} local experts per EP rank."
+                )
         self.l2_input_scale = l2_input_scale
         self.weight_format = weight_format
         self.activation = activation

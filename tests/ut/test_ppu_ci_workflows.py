@@ -277,7 +277,10 @@ def test_workflow_runner_policy(path):
         _assert_job_runner_policy(
             job,
             job_id,
-            allow_hosted=(path.name in {"ut.yaml", "build-cpu-ut-image.yaml"}),
+            allow_hosted=(
+                path.name
+                in {"ut.yaml", "build-cpu-ut-image.yaml", "publish-public-wiki.yaml"}
+            ),
         )
 
 
@@ -518,7 +521,7 @@ def test_untrusted_workflows_have_no_write_permissions_or_inherited_secrets(name
         ("_ppu-build.yaml", ["build"]),
         ("_ppu-pin-ut.yaml", ["pin-unit-tests"]),
         ("_ppu-model-tests.yaml", ["prepare", "e2e"]),
-        ("_ppu-upstream-reuse.yaml", ["upstream-reuse"]),
+        ("_ppu-upstream-reuse.yaml", ["plan", "cpu", "upstream-reuse"]),
     ],
 )
 def test_every_pr_checkout_verifies_the_requested_sha_before_execution(name, job_ids):
@@ -783,7 +786,7 @@ def test_pr_pipeline_structure():
         "JOB_RESULTS": "${{ toJSON(needs) }}",
         "SKIP_PPU": "${{ inputs.skip_ppu }}",
         "SKIP_DEVICE_TESTS": "${{ inputs.skip_device_tests }}",
-        "UPSTREAM_REUSE_ONLY": "${{ inputs.upstream_reuse_only }}",
+        "UPSTREAM_REUSE_ONLY": "${{ inputs.upstream_reuse_only || needs.runtime-image.outputs.preview_reuse_only == 'true' }}",
         "RUN_ALL_TESTS": "${{ inputs.run_all_tests || '' }}",
         "EXISTING_BUILD_RUN_ID": "${{ inputs.existing_build_run_id || '' }}",
         "WHEEL_SOURCE_SHA": "${{ inputs.wheel_source_sha || '' }}",
@@ -1084,7 +1087,11 @@ def test_preview_route_listens_for_ci_changes_and_label_transitions():
             "labeled",
             "unlabeled",
         ],
-        "paths": [".github/workflows/**", "scripts/ci/**"],
+        "paths": [
+            ".github/workflows/**",
+            "scripts/ci/**",
+            "tests/upstream_reuse/modules/*.json",
+        ],
     }
 
 
@@ -1185,7 +1192,11 @@ def test_preview_concurrency_and_job_guards(
         ("pin-unit-tests", "_ppu-pin-ut.yaml", ["pin-unit-tests"]),
         ("model-tests", "_ppu-model-tests.yaml", ["prepare", "e2e"]),
         ("recipe-sanity", "_ppu-recipe-fast-sanity.yaml", ["prepare", "sanity"]),
-        ("upstream-reuse", "_ppu-upstream-reuse.yaml", ["upstream-reuse"]),
+        (
+            "upstream-reuse",
+            "_ppu-upstream-reuse.yaml",
+            ["plan", "cpu", "upstream-reuse"],
+        ),
     ],
 )
 def test_labeled_preview_propagates_merge_sha_to_build_and_test_checkouts(
@@ -1963,6 +1974,19 @@ def test_runtime_preflight_detects_the_upstream_reuse_entry_script(
     )
     assert result.returncode == 0, result.stderr
     assert output.read_text() == f"supported={str(present).lower()}\n"
+
+
+def test_missing_launcher_cannot_silently_disable_module_execution(
+    build_jobs, tmp_path
+):
+    step = find_step(build_jobs["runtime-image"]["steps"], id="reuse")
+    (tmp_path / "tests/upstream_reuse/modules").mkdir(parents=True)
+    result = run_shell(
+        step["run"],
+        env=dict(os.environ, SOURCE_DIR=str(tmp_path)),
+        output=tmp_path / "output",
+    )
+    assert result.returncode and "require a regular launcher" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -3315,10 +3339,14 @@ def test_nightly_public_summary_exports_safe_image_digest_and_versions(tmp_path)
                 "schema": 1,
                 "install_mode": "prebuilt_image",
                 "runtime_image_digest": digest,
+                "sdk_sha256": "1" * 64,
+                "torch_sha256": "2" * 64,
                 "versions": {
                     "vllm": "0.10.2+sail",
                     "vllm_sail": "0.34.0.dev1",
                     "torch": "2.13.0",
+                    "pla": "2.2.2+eda543",
+                    "acext": "0.4.1",
                 },
             }
         ),
@@ -3977,16 +4005,268 @@ def test_nightly_public_summary_drops_missing_and_unsafe_metrics(
     )
 
 
-def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
+@pytest.mark.parametrize(
+    "changed,shortcut,run_all,preview,scope",
+    [
+        ('["tests/upstream_reuse/modules/kv_cache.json"]', True, False, "", "changed"),
+        ('["src.py"]', False, False, "", "pr"),
+        ('["src.py"]', False, True, "", "all"),
+        ("", False, False, "", "all"),
+        ("", False, False, '["scripts/ci/ppu_reuse_runner.py"]', "pr"),
+    ],
+)
+def test_reuse_scope_and_diff_are_forwarded(changed, shortcut, run_all, preview, scope):
+    call = workflow("ppu-build-and-test.yaml")["jobs"]["upstream-reuse"]["with"]
+    ctx = {
+        "inputs.changed_files": changed,
+        "inputs.upstream_reuse_only": shortcut,
+        "inputs.run_all_tests": run_all,
+        "needs.runtime-image.outputs.preview_files": preview,
+    }
+    assert expression(call["scope"], ctx) == scope
+    assert expression(call["changed_files"], ctx) == (changed or preview or "[]")
+    assert (
+        expression(
+            call["ready_epoch"],
+            {
+                "needs.build.outputs.ready_epoch": "1",
+                "needs.runtime-image.outputs.ready_epoch": "2",
+            },
+        )
+        == "1"
+    )
+    assert (
+        expression(
+            call["ready_epoch"], {"needs.runtime-image.outputs.ready_epoch": "2"}
+        )
+        == "2"
+    )
+
+
+def test_reuse_only_executing_jobs_stamp_the_retry_budget(tmp_path):
+    jobs = workflow("_ppu-upstream-reuse.yaml")["jobs"]
+    for lane in ("cpu", "upstream-reuse"):
+        steps = jobs[lane]["steps"]
+        record = find_step(steps, id="execution")
+        assert record["env"]["START"] == "${{ steps.budget.outputs.start }}"
+        assert (
+            record["env"]["RESULTS"] == "${{ steps.runtime.outputs.artifacts }}/reuse"
+        )
+        assert steps.index(record) < steps.index(
+            find_step(steps, uses="actions/upload-artifact@v4")
+        )
+        results = tmp_path / lane
+        results.mkdir()
+        run_shell(
+            record["run"],
+            env=dict(
+                os.environ, RESULTS=str(results), START="3700", GITHUB_RUN_ATTEMPT="2"
+            ),
+            strict=True,
+            check=True,
+        )
+        assert json.loads((results / "attempt.json").read_text()) == {
+            "attempt": 2,
+            "budget_start": 3700,
+        }
+    summary = jobs["summarize"]["steps"]
+    assert all(step.get("id") != "budget" for step in summary)
+    check = find_step(summary, name="Validate results against the original plan")
+    assert check["env"]["READY"] == "${{ inputs.ready_epoch }}"
+    assert '--run-attempt "$GITHUB_RUN_ATTEMPT"' in check["run"]
+
+
+def test_reuse_checks_planned_job_results():
+    jobs = workflow("_ppu-upstream-reuse.yaml")["jobs"]
+    assert set(jobs["summarize"]["needs"]) == set(jobs) - {"summarize"}
+    assert jobs["summarize"]["if"] == "always()"
+    assert jobs["cpu"]["runs-on"] == "sail-cluster"
+    assert jobs["cpu"]["container"]["image"] == "${{ needs.plan.outputs.image }}"
+    cpu = find_step(
+        jobs["cpu"]["steps"], name="Run CPU shards with no visible accelerators"
+    )
+    assert cpu["env"]["REUSE_CARDS"] == "0"
+    assert cpu["env"]["REUSE_SHARD"] == "cpu"
+    for lane, output in (("cpu", "has_cpu"), ("upstream-reuse", "has_ppu")):
+        job = jobs[lane]
+        assert job["needs"] == "plan"
+        for expected in ("true", "false"):
+            assert expression(
+                job["if"], {"needs.plan.outputs." + output: expected}
+            ) is (expected == "true")
+    guard = find_step(
+        jobs["summarize"]["steps"], name="Require all and only the planned jobs"
+    )
+    assert guard["if"] == "always()"
+    for plan, has_cpu, has_ppu, cpu, ppu, ok in [
+        ("success", "true", "true", "success", "success", True),
+        ("success", "false", "false", "skipped", "skipped", True),
+        ("success", "true", "false", "success", "skipped", True),
+        ("success", "false", "true", "skipped", "success", True),
+        ("success", "true", "false", "skipped", "skipped", False),
+        ("success", "true", "true", "success", "cancelled", False),
+        ("success", "true", "true", "failure", "success", False),
+        ("success", "true", "true", "success", "skipped", False),
+        ("success", "true", "true", "success", "failure", False),
+        ("success", "false", "true", "success", "success", False),
+        ("failure", "false", "false", "skipped", "skipped", False),
+        ("success", "", "", "skipped", "skipped", False),
+    ]:
+        result = subprocess.run(
+            ["bash", "-euc", guard["run"]],
+            capture_output=True,
+            env=dict(
+                os.environ,
+                PLAN_RESULT=plan,
+                HAS_CPU=has_cpu,
+                HAS_PPU=has_ppu,
+                CPU_RESULT=cpu,
+                PPU_RESULT=ppu,
+            ),
+        )
+        assert (result.returncode == 0) is ok
+
+
+@pytest.mark.parametrize(
+    "models,scheduled,skip,override,expected",
+    [
+        ("upstream_reuse", False, False, "", True),
+        ("upstream_reuse", False, True, "", None),
+        ("upstream_reuse", False, False, "some-tag", None),
+        ("recipe:all", False, False, "", False),
+        ("", True, False, "", True),
+    ],
+)
+def test_nightly_reuse_selection(tmp_path, models, scheduled, skip, override, expected):
+    jobs = workflow("ppu-accuracy-nightly.yaml")["jobs"]
+    step = find_step(jobs["select"]["steps"], id="select")
+    output = tmp_path / "output"
+    result = run_shell(
+        step["run"].replace("python3 -", f'"{sys.executable}" -', 1),
+        cwd=ROOT,
+        output=output,
+        env={
+            **os.environ,
+            "MODELS": models,
+            "SCHEDULED_REUSE": str(scheduled).lower(),
+            "GITHUB_ACTOR": "maintainer",
+            "SKIP_WHEEL_BUILD": str(skip).lower(),
+            "IMAGE_OVERRIDE": override,
+            "RECIPE_PUBLIC_ENABLED": "true",
+            "SCHEDULED_RECIPE_ENABLED": str(scheduled).lower(),
+            "SCHEDULED_LIGHT_PERF_ENABLED": "false",
+        },
+    )
+    if expected is None:
+        assert result.returncode != 0 and "Upstream reuse requires" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    info = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert info["run_reuse"] == str(expected).lower()
+    if models == "upstream_reuse":
+        assert (
+            info["run_recipe"] == info["run_recipe_810e"] == info["full_run"] == "false"
+        )
+        assert not info["light_perf_models"]
+    for ref, enabled in [("main", True), ("releases/v0.34.0", False)]:
+        assert (
+            expression(
+                step["env"]["SCHEDULED_REUSE"],
+                {"github.event_name": "schedule", "github.ref": "refs/heads/" + ref},
+            )
+            is enabled
+        )
+    job = jobs["upstream-reuse"]
+    assert (
+        job["with"]["pr_head_sha"]
+        == job["with"]["wheel_source_sha"]
+        == "${{ needs.select.outputs.target_sha }}"
+    )
+    assert (
+        job["with"]["scope"] == "all"
+        and job["with"]["build_run_id"] == "${{ github.run_id }}"
+    )
+    assert "upstream-reuse" in jobs["notify-summary"]["needs"]
+    assert (
+        expression(
+            job["if"],
+            {
+                "needs.select.result": "success",
+                "needs.build.result": "success",
+                "needs.select.outputs.run_reuse": info["run_reuse"],
+                "inputs.skip_wheel_build": skip,
+            },
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({}, True),
+        ({"TARGET_REF": ""}, True),
+        ({"TARGET_REF": "refs/heads/main"}, True),
+        ({"IMAGE_OVERRIDE": ""}, True),
+        ({"GITHUB_ACTOR": "maintainer"}, False),
+        ({"GITHUB_EVENT_NAME": "push"}, False),
+        ({"GITHUB_REF": "refs/heads/releases/v0.34.0"}, False),
+        ({"GITHUB_REF": "refs/heads/topic"}, False),
+        ({"TARGET_REF": "releases/v0.34.0"}, False),
+        ({"TARGET_REF": "a" * 40}, False),
+        ({"SKIP_WHEEL_BUILD": "true"}, False),
+        ({"MODELS": "recipe:glm-5.3"}, False),
+        ({"MODELS": ""}, False),
+    ],
+)
+def test_nightly_bot_recipe_dispatch_reuse(tmp_path, overrides, expected):
+    jobs = workflow("ppu-accuracy-nightly.yaml")["jobs"]
+    step = find_step(jobs["select"]["steps"], id="select")
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_ACTOR": "nightly-scheduler[bot]",
+        "GITHUB_REF": "refs/heads/main",
+        "TARGET_REF": "main",
+        "MODELS": "recipe:all",
+        "IMAGE_OVERRIDE": "nightly-image",
+        "SKIP_WHEEL_BUILD": "false",
+        "RECIPE_PUBLIC_ENABLED": "true",
+        "SCHEDULED_RECIPE_ENABLED": "false",
+        "SCHEDULED_REUSE": "false",
+        **overrides,
+    }
+    output = tmp_path / "output"
+    run_shell(
+        step["run"].replace("python3 -", f'"{sys.executable}" -', 1),
+        cwd=ROOT,
+        output=output,
+        env=env,
+        check=True,
+    )
+    values = read_github_file(output)
+    assert values["run_reuse"] == str(expected).lower()
+    assert values["run_recipe"] == "true"
+    if env["MODELS"] == "recipe:all":
+        assert values["run_recipe_810e"] == "true"
+    assert step["env"]["TARGET_REF"] == "${{ inputs.target_ref }}"
+    assert "image_tag" not in jobs["upstream-reuse"]["with"]
+    assert "image_digest" not in jobs["upstream-reuse"]["with"]
+
+
+def test_upstream_reuse_only_runs_in_the_authorized_pipeline_and_nightly():
     texts = {path.name: path.read_text() for path in WORKFLOWS.glob("*.y*ml")}
     callers = {
         name for name, text in texts.items() if "_ppu-upstream-reuse.yaml" in text
     }
-    assert callers == {"ppu-build-and-test.yaml"}
+    assert callers == {"ppu-build-and-test.yaml", "ppu-accuracy-nightly.yaml"}
     runners = {
         name
         for name, text in texts.items()
-        if "tests/upstream_reuse" in text
+        if re.search(
+            r"\b(?:pytest|bash|python3?)\s+.*(?:tests/upstream_reuse|ppu_upstream_reuse\.(?:py|sh))",
+            text,
+        )
         or 'ppu_runtime_container.sh" upstream-reuse' in text
         or 'ppu_k8s_pod_entrypoint.sh" upstream-reuse' in text
     }
@@ -3998,7 +4278,7 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
     [
         ("b" * 40, "1", None, True),
         ("c" * 40, "1", None, False),
-        ("b" * 40, "2", None, False),
+        ("b" * 40, "2", None, True),
         ("b" * 40, "0", None, False),
         ("b" * 40, "1", "hub", False),
         ("b" * 40, "1", "checkpoints", False),
@@ -4111,8 +4391,9 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
     assert "EXPECTED_VLLM_COMMIT=" + "b" * 40 in args
     assert "VLLM_SOURCE_ROOT=/upstream" in args
     assert args[-1] == "/source/scripts/ci/ppu_upstream_reuse.sh"
+    assert f"REUSE_CARDS={count}" in args
     assert "--ipc=host" in args
-    assert sum(arg.startswith("--device=/dev/alixpu_ppu") for arg in args) == 1
+    assert sum(arg.startswith("--device=/dev/alixpu_ppu") for arg in args) == int(count)
     assert not any(
         "TOKEN" in arg or "never-pass" in arg or "PPU_SDK" in arg for arg in args
     )
@@ -4133,27 +4414,26 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert "ppu_ci_install_wheel_dependency transformers '' --no-cache-dir" in text
     assert "requirements/dev.txt" not in text
     assert "current_platform.is_ppu()" in text
-    assert "VLLM_TARGET_DEVICE" not in text
+    assert "VLLM_TARGET_DEVICE=cpu" in text
     assert "torch.cuda.is_available()" in text
-    assert "assert count == 1" in text
+    assert "assert count == expected" in text
     assert "capability == (8, 9)" in text
     assert 'assert "890" in name.upper()' in text
     assert 'cd "${WORK_DIR}"' in text
     assert "cp -a /upstream" not in text and "PYTHONPATH=" not in text
-    assert "python -m pytest tests/ut/test_upstream_reuse_harness.py -q" in text
-    for arg in (
-        "tests/upstream_reuse -q -rs -m upstream_source",
-        "--require-upstream-source --strict-upstream-reuse",
-        "--upstream-reuse-target=890p",
-        "--upstream-reuse-report-dir=/artifacts/reuse",
-    ):
-        assert arg in text
+    assert "ppu_upstream_reuse.py" in text
+    assert "run --plan" in text and "--shard" in text
+    assert "for index in range(count)" in text
 
 
 @pytest.mark.parametrize(
     "change,reason",
     [
         ({}, None),
+        ({"count": 2, "expected": 2}, None),
+        ({"count": 0, "expected": 0, "is_ppu": False, "available": False}, None),
+        ({"count": 0, "expected": 0}, "namespace"),
+        ({"count": 2, "expected": 2, "bad_index": 1}, "non-M890"),
         ({"is_ppu": False}, "namespace"),
         ({"available": False}, "real PPU"),
         ({"count": 0}, "visible card"),
@@ -4181,15 +4461,21 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
     }
     platform = types.SimpleNamespace(
         is_ppu=lambda: values["is_ppu"],
+        is_cpu=lambda: not values["is_ppu"],
         get_device_capability=lambda _: values["platform_capability"],
     )
+    if values.get("expected") == 0:
+        # No general plugins are loaded for the upstream CPU target.
+        del platform.is_ppu
     torch = types.SimpleNamespace(
         __file__="/site-packages/torch/__init__.py",
         __version__="2.13+sail",
         cuda=types.SimpleNamespace(
             is_available=lambda: values["available"],
             device_count=lambda: values["count"],
-            get_device_name=lambda _: values["name"],
+            get_device_name=lambda i: "other"
+            if i == values.get("bad_index")
+            else values["name"],
             get_device_capability=lambda _: values["capability"],
         ),
     )
@@ -4208,6 +4494,7 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     for key, value in {
+        "REUSE_CARDS": str(values.get("expected", 1)),
         "TESTED_SAIL_COMMIT": "a" * 40,
         "EXPECTED_SAIL_COMMIT": "b" * 40,
         "EXPECTED_VLLM_COMMIT": "c" * 40,
@@ -4228,9 +4515,12 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
         identity = json.loads((tmp_path / "runtime-identity.json").read_text())
         assert identity["tested_sha"] == "a" * 40
         assert identity["wheel_source_sha"] == "b" * 40
-        assert identity["is_ppu"] is True
-        assert identity["device_count"] == 1
-        assert identity["capability"] == [8, 9]
+        assert identity["is_ppu"] == values["is_ppu"]
+        assert identity["device_count"] == values["count"]
+        assert (
+            identity["devices"]
+            == [{"name": "ZW-M890P", "capability": [8, 9]}] * values["count"]
+        )
         assert identity["torchvision_version"] == "0.28.0"
         assert identity["hf_home"] == "/nas_aisw/datasets/hf_cache"
         assert identity["hf_hub_cache"] == "/nas_aisw/datasets/hf_cache/hub"
@@ -4251,6 +4541,7 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
             },
         ),
         (b"\xff\0", {"run_all": "true"}),
+        (b"", {"run_all": "true"}),
         (b"line\nbreak\0", {"run_all": "true"}),
         (b"x" * (32 * 1024) + b"\0", {"run_all": "true"}),
     ],
@@ -4299,6 +4590,111 @@ def test_preview_extracts_changed_paths_from_tested_merge(
     if "changed_files" in values:
         values["changed_files"] = json.loads(values["changed_files"])
     assert values == expected
+
+
+def test_preview_module_diff_matches_dispatch_and_gate(build_jobs, tmp_path):
+    runtime = build_jobs["runtime-image"]
+    step = next(s for s in runtime["steps"] if s.get("id") == "preview_files")
+    assert (
+        runtime["outputs"]["preview_reuse_only"]
+        == "${{ steps.preview_files.outputs.reuse_only }}"
+    )
+    repo = tmp_path / "preview"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Tester")
+    git("config", "user.email", "tester@example.com")
+    for directory in (
+        "scripts/ci",
+        ".github/workflows",
+        "tests/upstream_reuse/modules",
+    ):
+        shutil.copytree(ROOT / directory, repo / directory)
+    pin = ".github/vllm-main-verified.commit"
+    shutil.copyfile(ROOT / pin, repo / pin)
+    git("add", ".")
+    git("commit", "--no-gpg-sign", "-qm", "Base")
+
+    def probe(base, head):
+        output = tmp_path / "output"
+        output.write_text("")
+        subprocess.run(
+            [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                step["run"].replace("python3 -I", f'"{sys.executable}" -I', 1),
+            ],
+            env={
+                **os.environ,
+                "SOURCE_DIR": str(repo),
+                "BASE_SHA": base,
+                "GITHUB_SHA": head,
+                "GITHUB_OUTPUT": str(output),
+            },
+            check=True,
+        )
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def commit():
+        base = git("rev-parse", "HEAD")
+        git("add", "-A")
+        git("commit", "--no-gpg-sign", "-qm", "Proposed changes")
+        return base, git("rev-parse", "HEAD")
+
+    path = "tests/upstream_reuse/modules/kv_cache.json"
+    renamed = path.replace("kv_cache", "new_cache")
+    (repo / path).write_text("{}")
+    base, head = commit()
+    values = probe(base, head)
+    assert values == {"reuse_only": "true", "changed_files": json.dumps([path])}
+    assert probe(head, head) == {"run_all": "true"}
+    assert "reuse_only" not in probe(base, base)
+    assert "reuse_only" not in probe("", head)
+    context = {
+        "github.event_name": "pull_request",
+        "github.event.action": "synchronize",
+        "github.event.pull_request.draft": False,
+        "github.event.pull_request.labels.*.name": ["ci-preview"],
+        "needs.runtime-image.outputs.preview_reuse_only": values["reuse_only"],
+        "needs.runtime-image.outputs.preview_files": values["changed_files"],
+        "needs.runtime-image.outputs.upstream_reuse": "true",
+        "needs.runtime-image.result": "success",
+        "needs.build.result": "success",
+        "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
+    }
+    for job_id in ("pin-unit-tests", "model-tests", "recipe-sanity"):
+        context["needs.runtime-image.outputs.recipe_sanity"] = (
+            "false" if job_id == "model-tests" else "true"
+        )
+        assert not expression(build_jobs[job_id]["if"], context)
+    for job_id in ("runtime-image", "build", "upstream-reuse", "gate"):
+        assert expression(build_jobs[job_id]["if"], context)
+    assert expression(
+        build_jobs["gate"]["steps"][0]["env"]["UPSTREAM_REUSE_ONLY"], context
+    )
+    call = build_jobs["upstream-reuse"]["with"]
+    assert expression(call["scope"], context) == "changed"
+    assert expression(call["changed_files"], context) == values["changed_files"]
+    (repo / path).rename(repo / renamed)
+    changes = probe(*commit())
+    assert changes.get("reuse_only") == "true"
+    assert json.loads(changes["changed_files"]) == [path, renamed]
+    (repo / renamed).unlink()
+    assert probe(*commit()) == {
+        "reuse_only": "true",
+        "changed_files": json.dumps([renamed]),
+    }
+    (repo / path).write_text("{}")
+    (repo / pin).unlink()
+    assert "reuse_only" not in probe(*commit())
+    (repo / path).write_text("{ }")
+    assert "reuse_only" not in probe(*commit())
 
 
 def test_preview_falls_back_to_run_all_without_first_parent(build_jobs, tmp_path):
@@ -4584,6 +4980,10 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
         "recipes/models/Qwen/Qwen3.8-27B.yaml",
         "tests/e2e/models/test_dummy.py",
         "scripts/ci/ppu_recipe.py",
+        "scripts/ci/ppu_e2e_select.py",
+        "scripts/ci/public_docs.py",
+        "tools/render_env_docs.py",
+        "vllm_sail/envs.py",
     ):
         assert _matches_pr_paths(should_match), should_match
     for should_skip in ("README.md", "vllm_sail/platform.py"):
@@ -4602,7 +5002,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
 
     step = next(s for s in job["steps"] if "ppu_recipe.py diff" in s.get("run", ""))
     assert "ppu_recipe.py validate --all --vllm-parser skip" in step["run"]
-    assert "ppu_recipe.py render-matrix --check" in step["run"]
+    assert '--output "$RUNNER_TEMP/public-docs/resolved-command-diff.md"' in step["run"]
     assert "--only-when-changed" in step["run"]
     assert "--include-signoff-hint" in step["run"]
     assert "$GITHUB_STEP_SUMMARY" in step["run"]
@@ -4658,6 +5058,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
             **os.environ,
             "BASE_SHA": base_sha,
             "GITHUB_STEP_SUMMARY": str(summary_file),
+            "RUNNER_TEMP": str(tmp_path),
             "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
         },
         capture_output=True,
@@ -4667,7 +5068,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     assert "::notice title=Model Recipe Sign-off Checklist::" in res.stdout
     assert "Model Recipe Sign-off Reminder" in summary_file.read_text()
 
-    # Positive control: ordinary non-recipe YAML under configs/ passes with empty summary.
+    # Ordinary non-recipe YAML passes with an empty resolved command diff.
     ordinary_base = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=repo, text=True
     ).strip()
@@ -4687,13 +5088,15 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
             **os.environ,
             "BASE_SHA": ordinary_base,
             "GITHUB_STEP_SUMMARY": str(ordinary_summary),
+            "RUNNER_TEMP": str(tmp_path),
             "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
         },
         capture_output=True,
         text=True,
     )
     assert ordinary_res.returncode == 0, ordinary_res.stderr
-    assert ordinary_summary.read_text() == ""
+    assert not ordinary_summary.exists()
+    assert (tmp_path / "public-docs/resolved-command-diff.md").read_text() == ""
 
     # Counterexample: stray ppu-serving/v1 YAML copied under configs/ fails the workflow step.
     shutil.copy2(
@@ -4714,6 +5117,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
             **os.environ,
             "BASE_SHA": ordinary_base,
             "GITHUB_STEP_SUMMARY": str(stray_summary),
+            "RUNNER_TEMP": str(tmp_path),
             "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
         },
         capture_output=True,
@@ -4763,6 +5167,18 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ("_ppu-recipe-model-sanity.yaml", "sanity"): (
             "runtime",
             ("trusted_rel", "source_rel"),
+        ),
+        ("_ppu-upstream-reuse.yaml", "plan"): (
+            "runtime",
+            ("source_rel", "trusted_rel", "upstream_rel"),
+        ),
+        ("_ppu-upstream-reuse.yaml", "cpu"): (
+            "runtime",
+            ("source_rel", "upstream_rel"),
+        ),
+        ("_ppu-upstream-reuse.yaml", "summarize"): (
+            "runtime",
+            ("trusted_rel",),
         ),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"): (
             "runtime",
@@ -5468,7 +5884,24 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
                 assert not any("TOKEN" in key or "IMAGE" in key for key in env)
         with_cfg = cluster_step["with"]
         assert with_cfg["namespace"] == "ppu-sched"
-        assert with_cfg["nnodes"] == 0
+        if mode == "upstream-reuse":
+            assert (
+                with_cfg["nproc_per_node"]
+                == env["PPU_CI_DEVICE_COUNT"]
+                == "${{ matrix.cards_per_node }}"
+            )
+            assert env["REUSE_SHARD"] == "${{ matrix.id }}"
+            for nodes in (1, 2, 4):
+                assert int(expression(with_cfg["nnodes"], {"matrix.nodes": nodes})) == (
+                    0 if nodes == 1 else nodes
+                )
+            assert with_cfg["image"] == "${{ needs.plan.outputs.image }}"
+            assert "REUSE_PLAN" in with_cfg["command"]
+            assert job["strategy"]["fail-fast"] is False
+        else:
+            assert with_cfg["nnodes"] == 0
+            assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
+            assert int(with_cfg["execution_timeout_minutes"]) > 0
         if filename == "_ppu-recipe-fast-sanity.yaml":
             assert (
                 with_cfg["node_selector"]
@@ -5480,9 +5913,11 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert with_cfg["default_nas_mounts"] == "none"
         assert with_cfg.get("host_volumes") == expected_vols
         assert with_cfg["source_dir"] == "/workspace/staged"
-        assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
-        assert int(with_cfg["timeout_minutes"]) > 0
-        assert int(with_cfg["execution_timeout_minutes"]) > 0
+        timeout = with_cfg["timeout_minutes"]
+        if mode == "upstream-reuse":
+            assert timeout == "${{ steps.dispatch.outputs.minutes }}"
+        else:
+            assert int(timeout) > 0
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg
         assert f'scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}' in with_cfg["command"]
@@ -6687,3 +7122,77 @@ def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
         assert res.returncode != 0
         assert not (art / "bisect-result.json").exists()
         assert signature not in res.stdout and signature not in res.stderr
+
+
+@pytest.mark.parametrize(
+    "left,minutes", [(None, 100), (120, 2), (1800, 30), (10, None), (-1, None)]
+)
+def test_reuse_cluster_submission_uses_remaining_budget(tmp_path, left, minutes):
+    import time
+
+    job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["upstream-reuse"]
+    step = find_step(job["steps"], id="dispatch")
+    output = tmp_path / "time"
+    env = dict(
+        os.environ, DEADLINE="0" if left is None else str(int(time.time()) + left)
+    )
+    result = run_shell(step["run"], env=env, output=output, strict=True)
+    if minutes is None:
+        assert result.returncode != 0
+    else:
+        assert result.returncode == 0
+        assert int(read_github_file(output)["minutes"]) == minutes
+        expected = int(env["DEADLINE"]) - 10 if left else 0
+        assert int(read_github_file(output)["test_deadline"]) == expected
+        assert find_step(job["steps"], id="cluster")["env"]["REUSE_DEADLINE"] == (
+            "${{ steps.dispatch.outputs.test_deadline }}"
+        )
+
+
+def test_reuse_cpu_activates_the_runtime_without_a_login_shell(tmp_path):
+    text = (ROOT / "scripts/ci/ppu_upstream_reuse.sh").read_text()
+    block = (
+        text[text.index('if [[ "${REUSE_CARDS}" == 0') :].split("\nfi", 1)[0] + "\nfi"
+    )
+    venv = tmp_path / ".venv"
+    block = block.replace("/opt/vllm/.venv", str(venv))
+    env = dict(os.environ, REUSE_CARDS="0", REUSE_RESULTS_DIR=str(tmp_path / "results"))
+    assert run_shell(block, env=env, strict=True).returncode != 0
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/python").symlink_to(sys.executable)
+    check = (
+        block
+        + '\ncommand -v python\nprintf "%s:%s" "$VLLM_TARGET_DEVICE" "$VLLM_PLUGINS"'
+    )
+    result = run_shell(check, env=env, strict=True, check=True)
+    assert result.stdout.splitlines() == [str(venv / "bin/python"), "cpu:"]
+
+
+@pytest.mark.parametrize(
+    "deadline,expected",
+    [
+        ("0", "start"),
+        ("1300", "--kill-after=10s 300s 1290"),
+        ("1010", None),
+        ("999", None),
+        ("", None),
+    ],
+)
+def test_reuse_cpu_install_and_execution_share_the_pr_deadline(
+    tmp_path, deadline, expected
+):
+    job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["cpu"]
+    step = find_step(job["steps"], name="Run CPU shards with no visible accelerators")
+    fake_ci_checkout(tmp_path, {"ppu_upstream_reuse.sh": "echo start\n"})
+    result = run_shell(
+        'date() { echo 1000; }\ntimeout() { echo "$1 $2 $REUSE_DEADLINE"; }\n'
+        + step["run"],
+        env=dict(os.environ, REUSE_DEADLINE=deadline, SOURCE=str(tmp_path)),
+        strict=True,
+    )
+    if expected is None:
+        assert result.returncode != 0
+        assert "start" not in result.stdout
+    else:
+        assert result.returncode == 0
+        assert result.stdout.strip() == expected

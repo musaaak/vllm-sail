@@ -32,7 +32,7 @@ application in the allowlist.
 
 ## Backend selection
 
-See [Backend selection](environment_variables.md#backend-selection) for the full
+See [Backend selection](https://github.com/vllm-project/vllm-sail/wiki/Runtime-Environment-Variables#backend-selection) for the full
 list of runtime backend toggles (`VLLM_SAIL_MOE_BACKEND`,
 `VLLM_SAIL_DENSE_BACKEND`, `VLLM_GDN_DECODE_KERNEL`, `VLLM_SAIL_QSA_KERNEL`,
 DeepGEMM/PLA/DeepSelect/DeepEP switches and fused quantization flags).
@@ -545,7 +545,7 @@ MXFP8 KV record, read once per process); optional Zhenwu M890 extensions are
 `VLLM_SAIL_PPU_KV_NVFP4=1` (lossy 288-byte NVFP4 compressed KV record when
 `sliding_window % 8 == 0`) and `VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE=1` (exact
 per-token FP32 output scales). See
-[DeepSeek V4.1 variables](environment_variables.md#deepseek-v41) for exact
+[DeepSeek V4.1 variables](https://github.com/vllm-project/vllm-sail/wiki/Runtime-Environment-Variables#deepseek-v41) for exact
 defaults and aliases.
 
 When any capability, wheel, or topology gate is closed, the selector falls back
@@ -558,7 +558,7 @@ to the baseline attention class and logs the closing gate.
 On Zhenwu 810E, the INT8 kpool indexer defaults to
 `VLLM_SAIL_KPOOL_DECODE_LOGITS=paged`. Set it to `non_paged` to use the
 gathered-cache fallback, which is bounded by `VLLM_SAIL_KPOOL_MAX_DENSE_POOLS`. See
-[GLM-5-Next kpool variables](environment_variables.md#glm-5-next-kpool).
+[GLM-5-Next kpool variables](https://github.com/vllm-project/vllm-sail/wiki/Runtime-Environment-Variables#glm-5-next-kpool).
 
 ### MiniMax M3 SAIL MSA
 
@@ -573,7 +573,7 @@ uses BF16 index/attend with FP32 logits. Selecting SAIL MSA downgrades full
 CUDA graphs to `PIECEWISE`. Use `VLLM_SAIL_MINIMAX_M3_MSA_INDEXER_TRITON=1` or
 `VLLM_SAIL_MINIMAX_M3_MSA_ATTEND_TRITON=1` to bisect either half against
 Triton; see
-[MiniMax M3 SAIL MSA variables](environment_variables.md#minimax-m3-sail-msa).
+[MiniMax M3 SAIL MSA variables](https://github.com/vllm-project/vllm-sail/wiki/Runtime-Environment-Variables#minimax-m3-sail-msa).
 
 ### Step-5 DSA
 
@@ -590,7 +590,7 @@ paged prefill/decode (`VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND=native`,
 `VLLM_SAIL_STEP5_DSA_PREFILL_PPU`,
 `VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION`), and FP16 indexer storage
 (`VLLM_STEP5_INDEXER_FP8_AS_FP16`, set before startup). See
-[Step-5 DSA variables](environment_variables.md#step-5-dsa).
+[Step-5 DSA variables](https://github.com/vllm-project/vllm-sail/wiki/Runtime-Environment-Variables#step-5-dsa).
 
 ## Compatibility controls
 
@@ -601,7 +601,7 @@ the guide describes legacy opt-in variable precedence and source-format limits.
 Legacy MoE and GDN switches (`VLLM_SAIL_DISABLE_MOE_WNA16_CUDA`,
 `VLLM_SAIL_FORCE_MOE_WNA16_CUDA`, `VLLM_SAIL_ENABLE_MOE_MARLIN`,
 `VLLM_SAIL_FUSED_GDN_DECODE`) are listed in
-[Online quantization and compatibility variables](environment_variables.md#online-quantization-and-compatibility).
+[Online quantization and compatibility variables](https://github.com/vllm-project/vllm-sail/wiki/Runtime-Environment-Variables#online-quantization-and-compatibility).
 
 ## Profiling
 
@@ -609,7 +609,7 @@ Enable opt-in NVTX instrumentation with `VLLM_SAIL_NVTX_PROFILE=1` (also
 accepts `VLLM_PPU_NVTX_PROFILE` and `SAIL_NVTX_PROFILE`), along with optional
 label detail flags (`VLLM_SAIL_NVTX_DUMP_DICT`, `VLLM_SAIL_NVTX_DUMP_TOPK`,
 `VLLM_SAIL_NVTX_VFA_DUMP_SEQLEN`); see
-[Profiling variables](environment_variables.md#profiling).
+[Profiling variables](https://github.com/vllm-project/vllm-sail/wiki/Runtime-Environment-Variables#profiling).
 The profiling integration requires the optional `nvtx` package; install it with
 `python -m pip install --no-build-isolation -e '.[profiling]'` from the repository
 root. The SAIL SDK's optional `model_prof` package adds iteration hooks, and

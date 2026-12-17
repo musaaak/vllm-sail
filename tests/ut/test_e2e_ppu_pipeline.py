@@ -439,6 +439,15 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
             ["glm-5.3-decode", "glm-5.3"],
         ),
         (
+            [
+                "recipes/models/zai-org/GLM-5.3.yaml",
+                ".github/workflows/publish-public-wiki.yaml",
+                "scripts/ci/public_docs.py",
+                "tests/ut/test_public_docs.py",
+            ],
+            ["glm-5.3-decode", "glm-5.3"],
+        ),
+        (
             ["tests/e2e/models/_golden/accuracy_qwen3.8-flash-next_890p.json"],
             ["qwen3.8-flash-next-dp8-ep", "qwen3.8-flash-next"],
         ),

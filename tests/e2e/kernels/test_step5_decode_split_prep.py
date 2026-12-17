@@ -6,7 +6,7 @@ import pytest
 pytestmark = pytest.mark.ppu
 
 
-def _inputs(tokens, half, csa, device="cuda"):
+def _inputs(tokens, half, csa, device="cuda", *, weights_dtype="float32"):
     import torch
 
     dtype = torch.bfloat16
@@ -22,7 +22,7 @@ def _inputs(tokens, half, csa, device="cuda"):
     vc = torch.randn_like(kc)
     q = torch.randn(tokens, 4 * 256, dtype=dtype, device=device)
     k = torch.randn(tokens, 256, dtype=dtype, device=device)
-    w = torch.randn(tokens, 4, device=device)
+    w = torch.randn(tokens, 4, device=device, dtype=getattr(torch, weights_dtype))
     iqw = torch.randn(256, dtype=dtype, device=device) * 0.1
     ikw = torch.randn(256, dtype=dtype, device=device) * 0.1
     ikb = torch.randn(256, dtype=dtype, device=device) * 0.1
@@ -68,10 +68,21 @@ def _inputs(tokens, half, csa, device="cuda"):
     return (q, k, w, iqw, ikw, ikb, rope_idx, positions, 1e-6, True), main_inputs, state
 
 
+def _check_weights(actual, source):
+    import torch
+
+    assert actual.dtype == torch.float32
+    heads = source.shape[1]
+    expected = torch.zeros_like(actual)
+    expected[:, 0, :heads] = source.float() * heads**-0.5
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("tokens", [4, 32, 64, 128])
 @pytest.mark.parametrize("half", [False, True])
 @pytest.mark.parametrize("csa", [False, True])
-def test_split_matches_joint(monkeypatch, tokens, half, csa):
+@pytest.mark.parametrize("weights_dtype", ["float32", "bfloat16"])
+def test_split_matches_joint(monkeypatch, tokens, half, csa, weights_dtype):
     import torch
     from vllm.platforms import current_platform
 
@@ -83,7 +94,7 @@ def test_split_matches_joint(monkeypatch, tokens, half, csa):
     vllm_sail.register_out_of_tree()
     from vllm.models.step5.nvidia.ops import qkv_indexer_norm_rope as joint_mod
 
-    args, main_inputs, state = _inputs(tokens, half, csa)
+    args, main_inputs, state = _inputs(tokens, half, csa, weights_dtype=weights_dtype)
     kwargs = {}
     if state is not None:
         kwargs = {
@@ -122,12 +133,13 @@ def test_split_matches_joint(monkeypatch, tokens, half, csa):
     original_split = split_mod._split_prepare
 
     def spy(*a, **kw):
-        calls.append(1)
+        calls.append(a[2].dtype)
         return original_split(*a, **kw)
 
     monkeypatch.setattr(split_mod, "_split_prepare", spy)
     actual = joint_mod.qkv_indexer_norm_rope(*args, main_inputs=main_inputs, **kwargs)
-    assert calls, "decode shape must take the split path"
+    assert calls == [getattr(torch, weights_dtype)]
+    _check_weights(actual[2], args[2])
 
     assert actual[0].dtype == (torch.float16 if half else torch.float8_e4m3fn)
     for got, want in zip(actual[:3], expected[:3], strict=True):
@@ -153,7 +165,8 @@ def test_split_matches_joint(monkeypatch, tokens, half, csa):
 
 
 @pytest.mark.parametrize("half", [False, True])
-def test_split_graph_replay_with_csa(monkeypatch, half):
+@pytest.mark.parametrize("weights_dtype", ["float32", "bfloat16"])
+def test_split_graph_replay_with_csa(monkeypatch, half, weights_dtype):
     import torch
     from vllm.platforms import current_platform
 
@@ -166,7 +179,7 @@ def test_split_graph_replay_with_csa(monkeypatch, half):
     vllm_sail.register_out_of_tree()
     from vllm.models.step5.nvidia.ops import qkv_indexer_norm_rope as joint_mod
 
-    args, main_inputs, state = _inputs(64, half, True)
+    args, main_inputs, state = _inputs(64, half, True, weights_dtype=weights_dtype)
     kwargs = {
         "decode_cache": state.cache,
         "decode_ring": state.ring,
@@ -187,6 +200,7 @@ def test_split_graph_replay_with_csa(monkeypatch, half):
     graph.replay()
     torch.cuda.synchronize()
     assert out[0].dtype == (torch.float16 if half else torch.float8_e4m3fn)
+    _check_weights(out[2], args[2])
     assert torch.count_nonzero(state.ring.rows[:64]) > 0
     assert torch.count_nonzero(state.cache.mean.view(torch.uint8)) > 0
     assert torch.count_nonzero(main_inputs[5].view(torch.uint8)) > 0
@@ -215,7 +229,10 @@ def test_large_shape_keeps_joint(monkeypatch):
 @pytest.mark.parametrize("tokens", [1, 4, 32, 64, 128])
 @pytest.mark.parametrize("half", [False, True])
 @pytest.mark.parametrize("csa", [False, True])
-def test_sm80_split_exact_outputs_cache_and_graph(monkeypatch, tokens, half, csa):
+@pytest.mark.parametrize("weights_dtype", ["float32", "bfloat16"])
+def test_sm80_split_exact_outputs_cache_and_graph(
+    monkeypatch, tokens, half, csa, weights_dtype
+):
     """Cover all 810E outputs; poison output/cache before graphs to detect skipped work."""
     import torch
     from vllm.platforms import current_platform
@@ -230,7 +247,7 @@ def test_sm80_split_exact_outputs_cache_and_graph(monkeypatch, tokens, half, csa
 
     from vllm_sail.models.step5.ops import decode_split_prep as split_mod
 
-    args, main, state = _inputs(tokens, half, csa)
+    args, main, state = _inputs(tokens, half, csa, weights_dtype=weights_dtype)
     args = (*args[:8], 1e-5, True)
     main = (main[0], main[1].float(), main[2].float(), *main[3:10], 1e-5, *main[11:])
     kwargs = {"main_inputs": main}
@@ -260,15 +277,16 @@ def test_sm80_split_exact_outputs_cache_and_graph(monkeypatch, tokens, half, csa
     original = split_mod._split_prepare
 
     def spy(*a, **kw):
-        calls.append(1)
+        calls.append(a[2].dtype)
         return original(*a, **kw)
 
     monkeypatch.setattr(split_mod, "_split_prepare", spy)
     actual = joint_mod.qkv_indexer_norm_rope(*args, **kwargs)
-    assert calls, "Verified TP4 contracts must enter the SM80 split path"
+    assert calls == [getattr(torch, weights_dtype)]
     assert actual[0].dtype == (torch.float16 if half else torch.float8_e4m3fn)
 
     def check(outputs):
+        _check_weights(outputs[2], args[2])
         for got, want in zip(outputs, expected, strict=True):
             assert torch.equal(got.cpu().contiguous().view(torch.uint8), want)
         for got, want in zip(main[5:7], expected_cache, strict=True):

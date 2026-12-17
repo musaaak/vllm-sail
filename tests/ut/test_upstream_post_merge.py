@@ -775,10 +775,10 @@ def test_gate5_intentional_failure_three_channel_zero_leak_and_fail_closed_wipe(
 
     build_digest = "sha256:" + "d" * 64
     runtime_digest = "sha256:" + "e" * 64
-    tainted_build = f"reg.eng.t-head.cn/internal/sdk@{build_digest}"
-    tainted_runtime = f"art.alibaba-inc.com/ppu/vllm@{runtime_digest}"
+    tainted_build = f"fixture-registry.eng.t-head.cn/internal/sdk@{build_digest}"
+    tainted_runtime = f"fixture-artifact.alibaba-inc.com/ppu/vllm@{runtime_digest}"
     tainted_sig = "/nas_aisw/models/Step-5-Preview from 10.23.45.67. token=ghp_1234567890abcdefghij123456 user=wb-998877"
-    tainted_url = "https://ci.alibaba-inc.com/mnt/wl_nas/devops/run/192.168.1.8"
+    tainted_url = "https://fixture-ci.alibaba-inc.com/mnt/wl_nas/devops/run/192.168.1.8"
 
     res = post_merge.publish_sanitized_channels(
         gear="probe",
@@ -836,7 +836,7 @@ def test_gate5_intentional_failure_three_channel_zero_leak_and_fail_closed_wipe(
     # Direct fail-closed wipe test: forced leak raises RedactionViolationError AND deletes staging files!
     for sample in (
         "host=/nas_aisw/models/Qwen",
-        "mirror=https://art.eng.t-head.cn/pypi",
+        "mirror=https://fixture-pypi.eng.t-head.cn/pypi",
         "bare_domain=eng.t-head.cn",
         "bare_corp=alibaba-inc.com",
         "node ip 10.23.45.67.",

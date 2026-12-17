@@ -160,54 +160,29 @@ were produced, even when a failed recipe did not write a result summary.
 
 ### Upstream test reuse
 
-Upstream reuse runs on a single M890 card in the authorized PPU pipeline, not
-automatically on PRs or a nightly schedule. Trusted CI selects its Docker
-runtime in the workflow. PR Preview uses the runner's existing runtime.
-Upstream reuse enables the SAIL plugin with the validated CI wheels and
-preserves the image's torch/torchvision stack. It reuses the image's pytest,
-tblib, Numba and Transformers when they satisfy the test environment. Older
-images get any missing packages installed under the image constraints.
+[Module inventories and local reproduction](../../tests/upstream_reuse/README.md)
+describe how to select and run whole upstream pytest files. The ordinary PR
+suite includes Spec Decoding. The main Nightly schedule and bot dispatches
+of `recipe:all` on `main` with a wheel build also run KV Cache and Prefix
+Caching. To run just the upstream modules, select `models=upstream_reuse`.
+Nightly reuse uses the PR runtime image and wheels from the same run.
 
-The container reads `HF_HOME=/nas_aisw/datasets/hf_cache` in offline mode. The
-cache and `/nas_aisw/datasets/checkpoints/LLM` are mounted read-only at their host
-paths, so snapshot symlinks into the checkpoint tree remain valid. Imported
-model code uses a writable temporary `HF_MODULES_CACHE`; no checkpoints are
-downloaded or modified. Missing model files still fail strict reuse, including
-cache entries whose snapshot directory exists but is empty. Diagnostics record
-the cache and checkpoint paths.
+The CPU reuse job disables platform plugins and verifies that zero accelerators
+are visible. M890 jobs enable the SAIL plugin and check every visible device.
+Both use the pinned vLLM tests, validated wheels and the SDK and Torch stack
+from the CI image. Each file runs in a fresh process. PPU jobs mount the
+offline Hugging Face cache and checkpoint root read-only. A config fixture
+can supply metadata for a test that needs no model weights.
 
-For a local diagnostic in a prepared CPU environment with the exact upstream
-checkout, run the CPU entries with plugin loading disabled. This checks upstream
-behavior only and is not PPU qualification:
+Check the job summary for file counts, failures, durations and allocations.
+The `reuse-plan-*`, `reuse-shard-*` and `reuse-summary-*` artifacts contain the
+plan, per-file logs, JUnit XML, runtime identities and verified results.
+The gate rejects missing files, shards or ranks, unexpected skips, and files
+without passing tests.
 
-```bash
-VLLM_PLUGINS='' VLLM_TARGET_DEVICE=cpu VLLM_SOURCE_ROOT=/path/to/pinned/vllm \
-  python -m pytest tests/upstream_reuse -q -rs \
-  -m "upstream_source and not ppu" --require-upstream-source \
-  --strict-upstream-reuse --upstream-reuse-target=cpu \
-  --upstream-reuse-report-dir=/path/to/reuse-report
-```
-
-Strict reuse requires each active entry to collect its declared minimum and
-actually pass at least one upstream case. Missing dependencies, import errors,
-empty runs and undeclared skips fail CI. Parked entries do not count as coverage.
-Reviewed skips identify the node, reason and maximum count; an all-skipped entry
-still fails. Reports retain per-entry JUnit XML, logs and execution counts.
-On offline runners, only Hugging Face repositories explicitly declared for the
-selected tests are checked before pytest. Pooling reuse excludes the two
-embedding-dimension cases that require Hugging Face model configuration. The
-39 remaining cases run offline without Hub cache dependencies and are required
-by the gate. This does not qualify either embedding model's support.
-
-The PPU pipeline consumes validated wheels for single-card M890 reuse, records
-source/wheel/upstream identities and verifies installed-package imports and the
-SDK/Torch stack. 810E is explicitly deferred because no CI runner is available.
-The authorized `/ci run` dispatcher uses default-branch workflow definitions;
-new reusable-job wiring becomes active after merge. Before merge, the existing
-`ci-preview` PR path can execute the changed pipeline for validation. Neither a
-local CPU run nor a deferred device establishes M890 or 810E correctness.
-Sources without `scripts/ci/ppu_upstream_reuse.sh`, such as release branches
-cut before this lane, skip M890 reuse and the PPU CI gate accepts that skip.
+The authorized `/ci run` dispatcher loads workflows from the default branch.
+Use `ci-preview` to verify workflow changes before merge. Older release
+branches keep their single-card launcher or skip reuse if they predate it.
 
 ## 3. Run device correctness tests
 
@@ -255,11 +230,11 @@ PyTorch reference. On PPU, a missing native dispatch registration fails the
 suite rather than skipping it.
 
 Coverage includes all supported head ratios, BF16/FP32 recurrent state and norm
-weights, FP16/BF16/FP32 gate bias, SiLU/sigmoid output gates, MTP lengths 1–8,
+weights, FP16/BF16/FP32 gate bias, SiLU/sigmoid output gates, MTP lengths 1–16,
 strided rows and state slots, padding and NULL slots, and repeated accepted-token
 rewind with changing request lengths. Every round checks outputs, candidate
-state writes, unused state storage and output-buffer guards. The suite also
-tests numerical boundaries and the layer's post-convolution entry point.
+state writes, unused state storage and output-buffer guards. Layer tests cover
+Triton fallback at width 17 and with `beta_scale=2.0`.
 
 The native-versus-Triton output keeps upstream's relative-L2 limit of `5e-4`;
 pointwise output/state comparisons retain the upstream model-path tolerances

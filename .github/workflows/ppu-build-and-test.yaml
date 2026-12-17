@@ -17,6 +17,10 @@ run-name: >-
 
 on:
   workflow_call:
+    outputs:
+      ready_epoch:
+        description: Unix timestamp when validated wheels became available
+        value: ${{ jobs.build.outputs.ready_epoch || jobs.runtime-image.outputs.ready_epoch }}
     inputs:
       pr_head_sha:
         description: Exact PR head SHA under test
@@ -51,7 +55,7 @@ on:
         type: boolean
         default: false
       changed_files:
-        description: JSON array of PR changed repository paths for fast_sanity selection
+        description: JSON array of changed paths for fast_sanity and upstream reuse
         type: string
         default: ""
       upstream_reuse_only:
@@ -64,6 +68,7 @@ on:
     paths:
       - ".github/workflows/**"
       - "scripts/ci/**"
+      - "tests/upstream_reuse/modules/*.json"
 
 permissions:
   contents: read
@@ -102,6 +107,8 @@ jobs:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
       upstream_reuse: ${{ steps.reuse.outputs.supported }}
+      preview_files: ${{ steps.preview_files.outputs.changed_files }}
+      preview_reuse_only: ${{ steps.preview_files.outputs.reuse_only }}
       recipe_sanity: ${{ steps.recipe.outputs.supported }}
       recipe_matrix: ${{ steps.recipe_matrix.outputs.recipe_matrix }}
       recipe_lanes: ${{ steps.recipe_matrix.outputs.recipe_lanes }}
@@ -172,8 +179,12 @@ jobs:
         env:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
         run: |
-          if [[ -f "${SOURCE_DIR}/scripts/ci/ppu_upstream_reuse.sh" ]]; then
+          launcher="${SOURCE_DIR}/scripts/ci/ppu_upstream_reuse.sh"
+          if [[ -f "$launcher" && ! -L "$launcher" ]]; then
             echo supported=true >> "$GITHUB_OUTPUT"
+          elif [[ -d "${SOURCE_DIR}/tests/upstream_reuse/modules" || -e "${SOURCE_DIR}/scripts/ci/ppu_upstream_reuse.py" ]]; then
+            echo "::error::Upstream modules require a regular launcher"
+            exit 1
           else
             echo supported=false >> "$GITHUB_OUTPUT"
           fi
@@ -209,21 +220,25 @@ jobs:
           ${{ github.event_name == 'pull_request' && steps.recipe.outputs.supported == 'true' &&
           !contains(github.event.pull_request.labels.*.name, 'ready-run-all-tests') }}
         env:
+          BASE_SHA: ${{ github.base_ref == github.event.repository.default_branch && github.event.pull_request.base.sha || '' }}
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
         run: |
-          python3 -I - "$(realpath "${SOURCE_DIR}")" >> "$GITHUB_OUTPUT" <<'PY'
+          python3 -I -B - "$(realpath "${SOURCE_DIR}")" >> "$GITHUB_OUTPUT" <<'PY'
           import json
+          import os
           import subprocess
           import sys
+          from pathlib import Path
 
           source = sys.argv[1]
           git_base = ["git", "-c", f"safe.directory={source}", "-C", source]
           has_parent = subprocess.run(
               [*git_base, "rev-parse", "--verify", "--quiet", "HEAD^1"],
-              stdout=subprocess.DEVNULL,
+              stdout=subprocess.PIPE,
               stderr=subprocess.DEVNULL,
           )
-          if has_parent.returncode != 0:
+          base = os.environ.get("BASE_SHA")
+          if has_parent.returncode != 0 or (base and has_parent.stdout.decode().strip() != base):
               print("run_all=true")
               sys.exit(0)
           raw_paths = subprocess.check_output([
@@ -237,8 +252,19 @@ jobs:
               sys.exit(0)
           payload = json.dumps(paths, separators=(",", ":"))
           # Match the formal dispatcher limit. The selector reads one path per line.
-          if len(payload) <= 32 * 1024 and all("\n" not in p and "\r" not in p for p in paths):
+          if paths and len(payload) <= 32 * 1024 and all("\n" not in p and "\r" not in p for p in paths):
               print("changed_files=" + payload)
+              # Only a complete merge diff confined to inventories can take the
+              # shortcut. It also proves that the dispatch and runner files
+              # below are unchanged from the verified first parent.
+              if (base and all(p.startswith("tests/upstream_reuse/modules/") for p in paths)
+                      and subprocess.check_output([*git_base, "rev-parse", "HEAD"], text=True).strip() == os.environ["GITHUB_SHA"]):
+                  sys.path.insert(0, str(Path(source) / "scripts/ci"))
+                  from ppu_ci_command import REUSE_LAUNCHERS, REUSE_MODULE
+                  if (all(REUSE_MODULE.fullmatch(p) for p in paths)
+                          and all((Path(source) / p).is_file() and not (Path(source) / p).is_symlink()
+                                  for p in REUSE_LAUNCHERS)):
+                      print("reuse_only=true")
           else:
               print("run_all=true")
           PY
@@ -247,7 +273,7 @@ jobs:
         id: recipe_matrix
         if: >-
           ${{ !inputs.skip_device_tests &&
-          !inputs.upstream_reuse_only &&
+          !inputs.upstream_reuse_only && steps.preview_files.outputs.reuse_only != 'true' &&
           (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
           steps.recipe.outputs.supported == 'true' }}
         env:
@@ -411,7 +437,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
-      !inputs.upstream_reuse_only &&
+      !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
       (github.event_name != 'pull_request' ||
       ((((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
@@ -438,7 +464,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
-      !inputs.upstream_reuse_only &&
+      !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.recipe_sanity == 'false' &&
       (github.event_name != 'pull_request' ||
@@ -467,7 +493,7 @@ jobs:
       ${{ !cancelled() &&
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
       !inputs.skip_device_tests &&
-      !inputs.upstream_reuse_only &&
+      !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.recipe_sanity == 'true' &&
       needs.runtime-image.outputs.recipe_matrix != '{"include":[]}' &&
@@ -522,6 +548,11 @@ jobs:
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
+      ready_epoch: ${{ needs.build.outputs.ready_epoch || needs.runtime-image.outputs.ready_epoch || '' }}
+      changed_files: ${{ inputs.changed_files || needs.runtime-image.outputs.preview_files || '[]' }}
+      scope: >-
+        ${{ (inputs.upstream_reuse_only || needs.runtime-image.outputs.preview_reuse_only == 'true') && 'changed' ||
+        (inputs.run_all_tests || !(inputs.changed_files || needs.runtime-image.outputs.preview_files)) && 'all' || 'pr' }}
 
   gate:
     name: PPU CI gate
@@ -546,7 +577,7 @@ jobs:
           JOB_RESULTS: ${{ toJSON(needs) }}
           SKIP_PPU: ${{ inputs.skip_ppu }}
           SKIP_DEVICE_TESTS: ${{ inputs.skip_device_tests }}
-          UPSTREAM_REUSE_ONLY: ${{ inputs.upstream_reuse_only }}
+          UPSTREAM_REUSE_ONLY: ${{ inputs.upstream_reuse_only || needs.runtime-image.outputs.preview_reuse_only == 'true' }}
           RUN_ALL_TESTS: ${{ inputs.run_all_tests || '' }}
           EXISTING_BUILD_RUN_ID: ${{ inputs.existing_build_run_id || '' }}
           WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || '' }}

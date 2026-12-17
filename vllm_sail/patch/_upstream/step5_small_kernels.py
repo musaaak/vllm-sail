@@ -163,8 +163,11 @@ class Step5Model:
         hidden_states = self._cast_for_residual(hidden_states)
         padding = None
         if self.use_sequence_parallel:
-            padding = _step5_sp_padding(hidden_states)
-            hidden_states = sp_shard(hidden_states)
+            # PPU MODIFICATION: begin
+            padding = _step5_sp_padding(positions)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
+            # PPU MODIFICATION: end
         residual = None
         # PPU MODIFICATION: begin
         pending_shared = None
@@ -201,8 +204,10 @@ class Step5Model:
             # PPU MODIFICATION: end
         if residual is not None:
             hidden_states = layer._add_for_residual(hidden_states, residual)
-        if self.use_sequence_parallel:
+        # PPU MODIFICATION: begin
+        if get_pp_group().is_last_rank and self.use_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
+        # PPU MODIFICATION: end
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(

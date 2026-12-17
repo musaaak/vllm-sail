@@ -12,6 +12,13 @@ on:
       - "tests/ppu/**"
       - "tests/e2e/models/**"
       - "scripts/ci/ppu_recipe.py"
+      - "scripts/ci/ppu_e2e_select.py"
+      - "scripts/ci/public_docs.py"
+      - "tools/render_env_docs.py"
+      - "vllm_sail/envs.py"
+      - "vllm_sail/__init__.py"
+      - "docs/user_guide/environment_variables.md"
+      - "tests/ut/test_public_docs.py"
       - "tests/ut/test_ppu_recipe.py"
 
 permissions:
@@ -67,17 +74,18 @@ jobs:
           fi
           python3 -I -c 'import yaml'
 
-      - name: Validate PPU recipes, matrix doc, and render Resolved Command Diff
+      - name: Validate PPU recipes and render Resolved Command Diff
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/public-docs"
           python3 scripts/ci/ppu_recipe.py validate --all --vllm-parser skip
-          python3 scripts/ci/ppu_recipe.py render-matrix --check
           python3 scripts/ci/ppu_recipe.py diff \
             --base-ref "${BASE_SHA}" \
             --only-when-changed \
-            --include-signoff-hint >> "$GITHUB_STEP_SUMMARY"
+            --include-signoff-hint \
+            --output "$RUNNER_TEMP/public-docs/resolved-command-diff.md"
 
           repo_dir="$(realpath "$PWD")"
           changed_model_paths="$(git -c safe.directory="$repo_dir" -C "$repo_dir" diff --name-only "${BASE_SHA}...HEAD" -- \
@@ -92,3 +100,33 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+
+      - name: Render public references and summarize changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base_tree="$(mktemp -d "$RUNNER_TEMP/public-docs-base.XXXXXX")"
+          trap 'rm -rf "$base_tree"' EXIT
+          mkdir "$base_tree/source" "$base_tree/output"
+          git -c safe.directory="$(realpath "$PWD")" archive "$BASE_SHA" |
+            tar -x -C "$base_tree/source"
+          (
+            cd "$base_tree/source"
+            # Older release bases may predate one of the generators.
+            if [[ -f scripts/ci/ppu_recipe.py ]]; then
+              python3 scripts/ci/ppu_recipe.py render-matrix --output "$base_tree/output/PPU-Recipe-CI-Matrix.md"
+            fi
+            if [[ -f tools/render_env_docs.py ]]; then
+              python3 tools/render_env_docs.py --output "$base_tree/output/Runtime-Environment-Variables.md"
+            fi
+          )
+          python3 -m scripts.ci.public_docs render "$RUNNER_TEMP/public-docs"
+          python3 -m scripts.ci.public_docs summary "$RUNNER_TEMP/public-docs" \
+            --base "$base_tree/output" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-docs
+          path: ${{ runner.temp }}/public-docs/*.md
+          if-no-files-found: error

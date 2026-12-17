@@ -2534,14 +2534,18 @@ def test_glm_mega_admission_is_consistent_for_preloaded_model_classes(
         MegaMoEActivation=object,
     )
     modules("vllm.models.glm5next.nvidia.mega_moe", Glm5NextMegaMoEExperts=object)
-    cls = type("Glm5NextMoE", (), {"_init_mega_moe_experts": original})
+    cls = type(
+        "Glm5NextMoE",
+        (),
+        {"_init_mega_moe_experts": original, "forward": lambda *args, **kwargs: None},
+    )
     model = modules("vllm.models.glm5next.common.model", Glm5NextMoE=cls)
     captured = model.Glm5NextMoE if preloaded else None
     patch_module = load_patch("vllm_sail/patch/enhancement/models/glm5_next.py")
     captured = captured if preloaded else model.Glm5NextMoE
     owner = captured()
     config = ns(parallel_config=ns(enable_expert_parallel=False))
-    expected = "SAIL MegaMoE only supports MXFP4" if ppu else "requires expert parallel"
+    expected = "requires expert parallel"
     with pytest.raises(NotImplementedError, match=expected):
         owner._init_mega_moe_experts(config, object(), object(), "model.layers.45.mlp")
     assert patch_module._upstream_init_mega_moe_experts is original
