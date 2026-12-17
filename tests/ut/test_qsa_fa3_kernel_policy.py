@@ -275,3 +275,47 @@ def test_operator_facing_loggers_live_under_the_vllm_namespace(path):
     ]
     assert names, f'no init_logger("...") call found in {path.name}'
     assert all(name.startswith("vllm.") for name in names), names
+
+
+# ---------------------------------------------------------------------------
+# PCP: the gate consumes the policy; the forward stays structurally unchanged
+# ---------------------------------------------------------------------------
+def _patch_function(name: str) -> ast.FunctionDef:
+    tree = ast.parse(PATCH_PATH.read_text(), filename=str(PATCH_PATH))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"no {name}() in {PATCH_PATH.name}")
+
+
+def test_fa3_gate_consumes_the_pcp_policy_under_pcp():
+    """Under PCP the shape/dtype verdict comes from ``fa3_pcp_reason``.
+
+    The forward is structurally unchanged under PCP, so the selection gate is
+    the only PCP-aware code in the FA3 patch: it must consult the PCP policy
+    when PCP is active, so a future PCP-specific rejection fails closed (auto
+    falls back to Triton, cuda raises) instead of running an untested combo.
+    """
+    fn = _patch_function("qsa_fa3_unsupported_reason")
+    calls = {
+        node.func.id
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "fa3_pcp_reason" in calls, calls
+    assert "_pcp_active" in calls, calls
+
+
+def test_fa3_forward_has_no_pcp_branch():
+    """PCP correctness lives in the owner's gather/write, not the FA3 forward.
+
+    Local Q rows attend over the globally-written cache through the local block
+    table (local logical positions are the request-relative global positions),
+    so ``impl_forward`` must stay PCP-agnostic; a PCP branch here would mean the
+    contract drifted.
+    """
+    fn = _patch_function("impl_forward")
+    names = {node.id.lower() for node in ast.walk(fn) if isinstance(node, ast.Name)} | {
+        node.attr.lower() for node in ast.walk(fn) if isinstance(node, ast.Attribute)
+    }
+    assert not any("pcp" in name for name in names), names

@@ -7,6 +7,11 @@ torch-free so ``tests/ut`` covers it on a bare interpreter, while the probes tha
 need a platform, a ``flash_attn_3`` wheel or an allocation live in the caller
 (:mod:`vllm_sail.patch.enhancement.models.qwen4_exp_qsa`) and hand their verdict
 in as ``cuda_reason``.
+
+PCP adds no FA3 constraint beyond these shape/dtype gates:
+:func:`vllm_sail.models.qwen4_exp.pcp_policy.fa3_pcp_reason` reuses them, and the
+caller consumes that policy under PCP (this module cannot import it -- the policy
+imports these gates). The forward stays structurally unchanged under PCP.
 """
 
 from __future__ import annotations

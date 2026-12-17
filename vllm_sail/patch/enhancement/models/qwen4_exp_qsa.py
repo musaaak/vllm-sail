@@ -19,6 +19,7 @@ need a live platform and wheel, and the two patched methods.
 from __future__ import annotations
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 
 # Upstream has an import cycle: ``qsa`` does ``from . import model`` while
@@ -31,6 +32,7 @@ from vllm.models.qwen4_exp.nvidia import qsa
 from vllm.platforms import current_platform
 
 from vllm_sail import envs
+from vllm_sail.models.qwen4_exp.pcp_policy import fa3_pcp_reason
 from vllm_sail.models.qwen4_exp.qsa_fa3 import (
     QSAFA3Kernel,
     qsa_fa3_kv_dtype_reason,
@@ -63,6 +65,14 @@ _REMOVE_WHEN = (
 )
 
 
+def _pcp_active() -> bool:
+    config = get_current_vllm_config_or_none()
+    return (
+        config is not None
+        and config.parallel_config.prefill_context_parallel_size > 1
+    )
+
+
 def qsa_fa3_unsupported_reason(
     *,
     head_size: int,
@@ -82,10 +92,18 @@ def qsa_fa3_unsupported_reason(
         kv_cache_dtype: the layer's ``--kv-cache-dtype`` string.
         device: device to probe; defaults to the current one.
     """
-    reason = qsa_fa3_shape_reason(head_size, num_heads, num_kv_heads)
-    if reason is not None:
-        return reason
-    reason = qsa_fa3_kv_dtype_reason(kv_cache_dtype)
+    if _pcp_active():
+        # PCP adds no FA3 constraint beyond the ordinary shape/dtype verdict:
+        # the owner writes the gathered global K/V before impl.forward on the
+        # same stream, and FA3 reads local Q rows with the local block table
+        # against that cache. Route the verdict through the PCP policy so a
+        # future PCP-specific rejection fails closed (auto -> Triton, cuda
+        # raises) rather than silently running an untested combination.
+        reason = fa3_pcp_reason(head_size, num_heads, num_kv_heads, kv_cache_dtype)
+    else:
+        reason = qsa_fa3_shape_reason(
+            head_size, num_heads, num_kv_heads
+        ) or qsa_fa3_kv_dtype_reason(kv_cache_dtype)
     if reason is not None:
         return reason
     if not current_platform.is_ppu():
@@ -189,7 +207,9 @@ def impl_init(
         return
     # Resolved here, not per step: the answer depends only on the shape, the
     # environment and the wheel, and reserving the workspace here keeps the
-    # allocation out of the CUDA graph capture the builder allows.
+    # allocation out of the CUDA graph capture the builder allows. Under PCP the
+    # selection consults fa3_pcp_reason (see qsa_fa3_unsupported_reason), so the
+    # forward stays structurally unchanged: local Q rows over globally-written KV.
     self._sail_qsa_fa3 = select_qsa_fa3_kernel(
         head_size=head_size,
         num_heads=num_heads,

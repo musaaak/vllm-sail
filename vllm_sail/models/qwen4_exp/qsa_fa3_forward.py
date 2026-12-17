@@ -25,6 +25,16 @@ The output gate is applied separately: upstream folds it into the Triton
 kernel's epilogue, and FA3 has no such hook.
 :func:`~vllm_sail.models.qwen4_exp.ops.qsa_gate.qsa_apply_output_gate`
 reproduces that epilogue's rounding order exactly.
+
+Under prefill context parallelism (PCP) this sequence is unchanged. Every rank
+writes the full gathered global K/V into its own cache before ``impl.forward``
+runs on the same stream, so the local block table covers the whole request.
+``positions`` are the local Q rows' request-relative logical positions, which
+are also their global logical positions within the request:
+``expand_qsa_block_indices`` bounds each row's open-group causal tail by them,
+and ``qsa_fa3_prepare_page_table`` resolves them through that local block table
+to the physical slots holding the global KV. Local Q rows therefore attend over
+the globally-written cache with no PCP-specific branch here.
 """
 
 from __future__ import annotations
