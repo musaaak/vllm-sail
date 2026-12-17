@@ -542,7 +542,7 @@ def test_pcp_local_q_subset_over_global_cache(
     local_indices = block_indices[local_rows]
     local_positions = global_query_positions[local_rows]
     local_token_to_req = global_token_to_req[local_rows]
-    local_absolute = absolute[local_rows]
+    local_absolute = absolute[local_rows.cpu()]
     local_used = [used_list[r] for r in local_rows.tolist()]
 
     key_cache, value_cache = _split_packed(packed)
