@@ -7876,6 +7876,7 @@ def test_canary_probe_resolves_immutable_targets(
             **os.environ,
             "SOURCE_DIR": str(REPO_ROOT),
             "GITHUB_OUTPUT": str(out),
+            "VERIFIED_PIN": _sha(8),
             "TARGET_SHA": target,
             "LAST_GREEN_SHA": last_green,
             "FALLBACK_GREEN_SHAS": fallback,
@@ -7889,7 +7890,7 @@ def test_canary_probe_resolves_immutable_targets(
         "expected": target,
         "candidate": "" if target == VERIFIED_PIN else target,
         "verified": VERIFIED_PIN,
-        "control_sha": last_green or VERIFIED_PIN,
+        "control_sha": last_green or _sha(8),
         "can_bisect": can_bisect,
     }
 
@@ -8254,6 +8255,7 @@ def _run_smoke_case(
         "GITHUB_SHA": "c" * 40,
         "GITHUB_OUTPUT": str(pub_out),
         "GITHUB_STEP_SUMMARY": str(pub_summary),
+        "VERIFIED_PIN": VERIFIED_PIN,
         "SELECTED_GEAR": "probe",
         "TARGET_SHA": "b" * 40,
         "RC_TAG": "",
@@ -9225,6 +9227,58 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         assert rc_fail == 2
         assert not check_calls
         assert _read_json(fail_out)["status"] == "infra_error"
+
+
+def test_canary_topic_pin_is_not_a_verified_control(tmp_path, canary_jobs):
+    upstream = _init_git_repo(tmp_path / "upstream")
+    pin = _commit_repo_file(upstream, "core.py", "v1", "verified")
+    proposed = _commit_repo_file(upstream, "core.py", "v2", "proposed")
+    main = _init_git_repo(tmp_path / "main")
+    (main / ".github").mkdir()
+    pin_path = ".github/vllm-main-verified.commit"
+    _commit_repo_file(main, pin_path, pin, "verified")
+    checkout = tmp_path / "checkout"
+    _git(tmp_path, "clone", "-q", str(main), str(checkout))
+    sha = _commit_repo_file(checkout, pin_path, proposed, "pin bump")
+    (checkout / "scripts/ci").mkdir(parents=True)
+    shutil.copy(post_merge.__file__, checkout / "scripts/ci")
+    shutil.copy(post_merge.DEFAULT_RELEASE_TAG_FILE, checkout / ".github")
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+        "GITHUB_SHA": sha,
+        "GITHUB_REF": "refs/heads/topic",
+        "GITHUB_OUTPUT": str(output),
+        "REQUESTED_GEAR": "probe",
+        "SCHEDULE_CRON": "",
+        "UPSTREAM_REF_OVERRIDE": proposed,
+        "LAST_GREEN_OVERRIDE": "",
+        "FORCE_PROBE": "false",
+        "PRIOR_CANARY_RUN_ID": "",
+    }
+    route = canary_jobs["route"]
+    for step in route["steps"]:
+        if step.get("id") in {"pin", "route"}:
+            script = step["run"].replace(
+                "https://github.com/vllm-project/vllm.git", upstream.as_uri()
+            )
+            subprocess.run(["bash", "-c", script], check=True, env=env, cwd=checkout)
+    result = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert result["run_cpu"] == "true"
+    assert result["last_green_sha"] == result["verified_pin"] == pin
+    assert proposed not in result["fallback_green_shas"]
+    assert route["outputs"]["verified_pin"] == "${{ steps.pin.outputs.verified_pin }}"
+    assert canary_jobs["cpu-fast-check"]["env"]["VERIFIED_PIN"] == (
+        "${{ needs.route.outputs.verified_pin }}"
+    )
+    publish = next(
+        s
+        for s in canary_jobs["publish-and-triage"]["steps"]
+        if s.get("id") == "publish"
+    )
+    assert publish["env"]["VERIFIED_PIN"] == "${{ needs.route.outputs.verified_pin }}"
+    assert "--verified-pin-file" in publish["run"]
 
 
 def test_canary_cpu_fast_check_shell_routes_dependency_and_wheel_failures(

@@ -28,6 +28,7 @@ from tests.support.upstream import (  # noqa: E402
     BLOCK_NODES,
     DEF_NODES,
     _names_in_body,
+    imported_module_name,
     module_file,
     resolve_symbol,
 )
@@ -98,29 +99,30 @@ def _source_file(file: Path) -> tuple[list[str], ast.Module]:
 
 def _definition_variants(
     body: list[ast.stmt], path: tuple[str, ...]
-) -> list[tuple[ast.AST, str]]:
-    """Keep definitions, assignments and their guards in lexical order."""
+) -> list[tuple[ast.AST, tuple[str, ...], str]]:
+    """Keep bindings and their guards in lexical order before following imports."""
     variants = []
     for node in body:
         if isinstance(node, DEF_NODES) and node.name == path[0]:
             if len(path) == 1:
-                variants.append((node, ""))
+                variants.append((node, path, ""))
             elif isinstance(node, ast.ClassDef):
                 variants.extend(_definition_variants(node.body, path[1:]))
         elif (
-            len(path) == 1
-            and isinstance(node, ast.Assign | ast.AnnAssign)
-            and path[0] in _names_in_body([node])
-        ):
-            variants.append((node, ""))
+            isinstance(node, ast.Import | ast.ImportFrom)
+            or (len(path) == 1 and isinstance(node, ast.Assign | ast.AnnAssign))
+        ) and path[0] in _names_in_body([node]):
+            variants.append((node, path, ""))
         elif isinstance(node, BLOCK_NODES):
-            guard = (
-                ast.dump(node.test) if isinstance(node, ast.If) else type(node).__name__
-            )
+            guard = type(node).__name__
+            if isinstance(node, ast.If):
+                guard = ast.dump(node.test)
+            elif isinstance(node, ast.ExceptHandler) and node.type:
+                guard += ast.dump(node.type)
             for field in ("body", "orelse", "handlers", "finalbody"):
                 variants.extend(
-                    (definition, f"{guard}:{field}\n{context}")
-                    for definition, context in _definition_variants(
+                    (definition, local_path, f"{guard}:{field}\n{context}")
+                    for definition, local_path, context in _definition_variants(
                         getattr(node, field, []), path
                     )
                 )
@@ -137,32 +139,69 @@ def _definition_text(node: ast.AST, lines: list[str]) -> str:
     return "".join(lines[first_line - 1 : node.end_lineno])
 
 
-def _body(root: Path, target: str, *, seen: frozenset[str] = frozenset()) -> str | None:
+def _body(
+    root: Path,
+    target: str,
+    *,
+    seen: frozenset[str] = frozenset(),
+    require_attribute: bool = False,
+) -> str | None:
     if target in seen:
         raise ValueError(f"cyclic upstream alias for {target}")
-    resolved = resolve_symbol(root, target)
-    node = resolved.node
-    if node is None:
+    file, attributes = module_file(root, target, require_attribute=require_attribute)
+    if file is None or not attributes:
         return None
-    if isinstance(node, ast.Import | ast.ImportFrom):
-        raise ValueError(f"upstream provider source is unavailable for {target}")
-    lines, tree = _source_file(resolved.file)
-    variants = _definition_variants(tree.body, resolved.symbol_path) or [(node, "")]
+    lines, tree = _source_file(file)
+    path = tuple(attributes)
+    variants = _definition_variants(tree.body, path)
+    if not variants:
+        # Inherited and generated dataclass methods have no lexical binding here.
+        resolved = resolve_symbol(root, target, require_attribute=require_attribute)
+        if resolved.node is None:
+            return None
+        file, path = resolved.file, resolved.symbol_path
+        lines, tree = _source_file(file)
+        variants = _definition_variants(tree.body, path) or [(resolved.node, path, "")]
+    seen = seen | {target}
     body = ""
-    for binding, context in variants:
+    has_source = False
+    opaque_import = False
+    for binding, local_path, context in variants:
         body += context + _definition_text(binding, lines)
+        if isinstance(binding, ast.Import):
+            opaque_import = True
+            continue
+        if isinstance(binding, ast.ImportFrom):
+            module = imported_module_name(root, file, binding)
+            name = next(
+                alias.name
+                for alias in binding.names
+                if (alias.asname or alias.name) == local_path[0]
+            )
+            imported = ".".join((module, name, *local_path[1:]))
+            provider = _body(root, imported, seen=seen, require_attribute=True)
+            if provider is None:
+                # FlashMLA's optional submodule may be absent from the archive.
+                # Keep the import guard and continue to its local fallback.
+                opaque_import |= not module.startswith("vllm.")
+                continue
+            body += provider
+        has_source = True
         # Follow the provider in every branch, including local fallback stubs.
         if isinstance(binding, ast.Assign | ast.AnnAssign) and isinstance(
             binding.value, ast.Name
         ):
-            parts = resolved.file.relative_to(root).with_suffix("").parts
+            parts = file.relative_to(root).with_suffix("").parts
             module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
-            provider = _body(root, f"{module}.{binding.value.id}", seen=seen | {target})
+            provider = _body(root, f"{module}.{binding.value.id}", seen=seen)
             if provider is None:
                 raise ValueError(f"unresolved upstream assignment for {target}")
             body += provider
-    provenance = ".".join(resolved.symbol_path)
-    return f"{resolved.file.relative_to(root)}:{provenance}\n{body}"
+    if not has_source:
+        if opaque_import:
+            raise ValueError(f"upstream provider source is unavailable for {target}")
+        return None
+    return f"{file.relative_to(root)}:{'.'.join(path)}\n{body}"
 
 
 def _fingerprints(
@@ -228,6 +267,15 @@ def _accepted_cpu_revision(cursor: dict[str, Any]) -> str | None:
     """Find the cursor's recorded successful CPU revision, excluding failures."""
     green = cursor.get("last_cpu_green_sha")
     if not isinstance(green, str) or not re.fullmatch(r"[0-9a-f]{40}", green):
+        return None
+    # RC qualification can revoke a pass without changing probe history.
+    failed = cursor.get("shared_cpu_failed_shas", [])
+    if not isinstance(failed, list) or any(
+        not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+        for sha in failed
+    ):
+        return None
+    if green in failed:
         return None
     checked = cursor.get("last_cpu_checked_sha")
     status = cursor.get("last_cpu_status")
