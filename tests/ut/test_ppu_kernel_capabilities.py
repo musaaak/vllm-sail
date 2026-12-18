@@ -1000,7 +1000,10 @@ def test_deepep_factory_uses_bound_globals_and_quantized_protocol(
     assert provider.maybe_make_prepare_finalize(moe, None) == "original"
 
 
-def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
+@pytest.mark.parametrize("has_inference_mode", [False, True])
+def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(
+    modules, has_inference_mode
+):
     ns = types.SimpleNamespace
     platform = ns(ppu=True, is_ppu=lambda: platform.ppu)
     modules("vllm.platforms", current_platform=platform)
@@ -1015,13 +1018,26 @@ def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
     assert resolver.get_sail_cuda_pla_prefill_fwd() is None
     assert not resolver._resolved
 
-    def kernel():
-        return None
+    state = object()
+
+    if has_inference_mode:
+
+        def kernel(*, output_final_state, is_inference=True):
+            return state if output_final_state and not is_inference else None
+    else:
+
+        def kernel(*, output_final_state):
+            return state if output_final_state else None
 
     modules("pla.prefill.flashqla", chunk_gated_delta_rule_fwd=kernel)
     modules("pla.prefill.flashqla.ops", SUPPORTED_HEAD_CONFIGS=frozenset({(8, 4)}))
     env.VLLM_SAIL_USE_PLA = True
-    assert resolver.get_sail_cuda_pla_prefill_fwd() is kernel
+    resolved = resolver.get_sail_cuda_pla_prefill_fwd()
+    assert resolved(output_final_state=True) is state
+    assert resolved(output_final_state=False) is None
+    assert resolver.get_sail_cuda_pla_prefill_fwd() is resolved
+    if not has_inference_mode:
+        assert resolved is kernel
     assert resolver.get_sail_cuda_pla_prefill_head_configs() == frozenset({(8, 4)})
     env.VLLM_SAIL_USE_PLA = False
     assert resolver.get_sail_cuda_pla_prefill_fwd() is None

@@ -87,7 +87,20 @@ def _resolve_sail_cuda_pla_prefill() -> None:
             )
             return
 
-        _chunk_fwd_fn = chunk_gated_delta_rule_fwd
+        import inspect
+        from functools import partial
+
+        # Dense GDN continuation consumes the fifth return value. Newer PLA
+        # defaults to indexed inference and returns an empty placeholder even
+        # with output_final_state=True. Older builds lack this keyword.
+        try:
+            params = inspect.signature(chunk_gated_delta_rule_fwd).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "is_inference" in params:
+            _chunk_fwd_fn = partial(chunk_gated_delta_rule_fwd, is_inference=False)
+        else:
+            _chunk_fwd_fn = chunk_gated_delta_rule_fwd
         _supported_head_configs = SUPPORTED_HEAD_CONFIGS
         _resolved = True
         logger.info_once(
