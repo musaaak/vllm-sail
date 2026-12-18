@@ -839,6 +839,7 @@ jobs:
     steps:
       - *workspace
       - *check-cache
+      - *budget
       - *checkout-planner
       - *verify-planner
       - *download-plan
@@ -856,11 +857,12 @@ jobs:
           RESULTS: ${{ steps.runtime.outputs.artifacts }}
           TRUSTED: ${{ steps.runtime.outputs.trusted }}
           READY: ${{ inputs.ready_epoch }}
+          ATTEMPT_START: ${{ steps.budget.outputs.start }}
           BUDGET: ${{ inputs.pr_mode && '1800' || '0' }}
         run: |
           python3 -I "$TRUSTED/scripts/ci/ppu_upstream_reuse.py" summarize \
             --plan "$PLAN" --results "$RESULTS" --ready-epoch "${READY:-0}" \
-            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --attempt-start "$ATTEMPT_START" \
             --budget "$BUDGET" --output "$RUNNER_TEMP/reuse-summary.json"
 
       - name: Upload upstream reuse summary

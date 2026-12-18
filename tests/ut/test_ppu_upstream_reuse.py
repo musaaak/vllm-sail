@@ -290,16 +290,25 @@ def test_distributed_receipts_match_plan(mini):
         check()
 
 
-def test_only_deletions_are_allowed_to_have_no_jobs(tmp_path):
+def test_only_deletions_are_allowed_to_have_no_jobs(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="No upstream"):
         reuse.make_plan({}, [])
-    report = reuse.summarize(reuse.make_plan({}, [], ["retired"]), tmp_path)
+    plan = reuse.make_plan({}, [], ["retired"])
+    report = reuse.summarize(plan, tmp_path)
     assert report == {
         "modules": {},
         "removed": ["retired"],
         "errors": [],
         "resources": {},
     }
+    monkeypatch.chdir(tmp_path)
+    Path("plan.json").write_text(json.dumps(plan))
+    monkeypatch.setattr(reuse.time, "time", lambda: 3705)
+    reuse.main(
+        "summarize --results . --ready-epoch 100 --budget 1800 "
+        "--run-attempt 2 --attempt-start 3700".split()
+    )
+    assert reuse.read_json(Path("summary.json"))["budget_elapsed_s"] == 5
 
 
 def test_local_module_matching_resource_shape_and_junit_evidence(mini, monkeypatch):
@@ -380,7 +389,7 @@ def test_pr_budget_includes_wait_and_summary(mini, monkeypatch):
     assert "exceeded" in Path("summary.json").read_text()
 
 
-def test_retry_budget_tracks_executed_shards_not_summary(mini, monkeypatch):
+def test_retry_budget_excludes_wait_between_attempts(mini, monkeypatch):
     generate(Path.cwd(), "a", [A], [ppu(B)])
     for path in (A, B):
         Path(path).write_text("def test_ok(): pass\n")
@@ -413,9 +422,11 @@ def test_retry_budget_tracks_executed_shards_not_summary(mini, monkeypatch):
             json.dumps({"attempt": attempt, "budget_start": start})
         )
 
-    def check(attempt, now, ok):
+    def check(attempt, now, ok, *, attempt_start=None):
         monkeypatch.setattr(reuse.time, "time", lambda: now)
         cmd = [*args, "--run-attempt", str(attempt)]
+        if attempt_start is not None:
+            cmd.extend(["--attempt-start", str(attempt_start)])
         if ok:
             reuse.main(cmd)
         else:
@@ -427,23 +438,34 @@ def test_retry_budget_tracks_executed_shards_not_summary(mini, monkeypatch):
     shard("ppu-1", 1, 100, 1895)
     assert check(1, 1900, True)["budget_elapsed_s"] == 1800
     assert "exceeded" in check(1, 1905, False)["errors"][0]
-    # A retry of just the summary inherits the old deadline and both timings.
-    retry = check(2, 3730, False)
+    # A summary-only retry still has just five seconds left for queue and transfer.
+    retry = check(2, 3705, True, attempt_start=3700)
     assert retry["wheel_to_tests_s"] == {"CPU": 850, "PPU": 1795}
-    assert retry["budget_elapsed_s"] == 3630
+    assert retry["elapsed_s"] == 3605
+    assert retry["summary_s"] == 5
+    assert retry["budget_elapsed_s"] == 1800
+    assert "exceeded" in check(2, 3706, False, attempt_start=3700)["errors"][0]
+    for invalid in (None, 1894, 3706):
+        failure = check(2, 3705, False, attempt_start=invalid)
+        assert "retry start" in failure["errors"][0]
 
     # Only a rerun of a shard starts a new execution window.
     shard("ppu-1", 2, 3700, 4000)
-    retry = check(2, 4060, True)
+    retry = check(2, 4060, True, attempt_start=3700)
     assert retry["elapsed_s"] == 3960
     assert retry["budget_elapsed_s"] == 360
     assert retry["wheel_to_tests_s"] == {"CPU": 850, "PPU": 3900}
     assert retry["resources"]["ppu-1"]["queue_s"] == 100
-    assert "exceeded" in check(3, 5501, False)["errors"][0]
+    assert "exceeded" in check(2, 5501, False, attempt_start=3700)["errors"][0]
+    # A later summary-only retry keeps the latest execution's 300 seconds.
+    retry = check(3, 9050, True, attempt_start=9000)
+    assert retry["summary_s"] == 50
+    assert retry["budget_elapsed_s"] == 350
 
     # A newer execution cannot rescue a shard that exceeded its own budget.
     shard("cpu-0", 1, 100, 1901)
     assert "cpu-0" in check(2, 4060, False)["errors"][0]
+    assert "cpu-0" in check(3, 9050, False, attempt_start=9000)["errors"][0]
     shard("cpu-0", 1, 100, 950)
     shard("ppu-1", 3, 3900, 4050)
     assert "ppu-1" in check(2, 4060, False)["errors"][0]

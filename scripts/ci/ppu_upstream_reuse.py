@@ -491,17 +491,30 @@ def summary_command(args):
         ready_epoch=args.ready_epoch,
     )
     now = int(time.time())
-    if result["resources"]:
-        result["summary_s"] = max(
-            0, now - max(r["finished"] for r in result["resources"].values())
-        )
+    resources = result["resources"]
+    # A deletion-only plan has no shard execution cost.
+    finished = max(
+        (r["finished"] for r in resources.values()), default=args.ready_epoch
+    )
+    retry_gap = 0
+    # A summary-only retry keeps the previous execution cost and pays for
+    # queueing and transfer from the start of the current workflow attempt.
+    if (
+        args.budget
+        and (args.run_attempt or 1) > 1
+        and all(0 < r.get("attempt", 0) < args.run_attempt for r in resources.values())
+    ):
+        if finished <= args.attempt_start <= now:
+            retry_gap = args.attempt_start - finished
+        else:
+            result["errors"].append("Invalid summary retry start")
+    if resources:
+        result["summary_s"] = max(0, now - finished - retry_gap)
     if args.ready_epoch:
         result["elapsed_s"] = now - args.ready_epoch
-        # Only an actual shard execution can advance the summary deadline.
-        # A summary-only rerun must still include the original transfer/queue.
         latest = args.ready_epoch
         lanes = {}
-        for key, data in result["resources"].items():
+        for key, data in resources.items():
             lane = "PPU" if data["cards_per_node"] else "CPU"
             lanes[lane] = max(lanes.get(lane, 0), data["finished"] - args.ready_epoch)
             if "budget_start" in data:
@@ -512,7 +525,7 @@ def summary_command(args):
                         f"{key}: completion outside execution budget"
                     )
         result["wheel_to_tests_s"] = lanes
-        elapsed = now - latest
+        elapsed = now - latest - retry_gap
         if args.budget:
             result["budget_elapsed_s"] = elapsed
         if args.budget and not 0 <= elapsed <= args.budget:
@@ -551,9 +564,7 @@ def summary_command(args):
     if args.ready_epoch:
         lines.append(f"\nWheel ready to summary: {result['elapsed_s']}s")
         if args.budget and result["budget_elapsed_s"] != result["elapsed_s"]:
-            lines.append(
-                f"\nLatest execution to summary: {result['budget_elapsed_s']}s"
-            )
+            lines.append(f"\nTime charged to PR budget: {result['budget_elapsed_s']}s")
         for lane, duration in result["wheel_to_tests_s"].items():
             lines.append(f"\nWheel ready to {lane} test completion: {duration}s")
     print("\n".join(lines))
@@ -595,6 +606,12 @@ def main(argv=None):
     summary.add_argument("--output", type=Path, default=Path("summary.json"))
     summary.add_argument("--ready-epoch", type=int, default=0)
     summary.add_argument("--budget", type=int, default=0)
+    summary.add_argument(
+        "--attempt-start",
+        type=int,
+        default=0,
+        help="Workflow attempt start epoch for a summary-only PR retry",
+    )
     summary.add_argument(
         "--run-attempt",
         type=int,

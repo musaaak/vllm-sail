@@ -4092,10 +4092,15 @@ def test_reuse_only_executing_jobs_stamp_the_retry_budget(tmp_path):
             "budget_start": 3700,
         }
     summary = jobs["summarize"]["steps"]
-    assert all(step.get("id") != "budget" for step in summary)
+    assert all(step.get("id") != "execution" for step in summary)
+    budget = find_step(summary, id="budget")
+    assert budget == find_step(jobs["cpu"]["steps"], id="budget")
     check = find_step(summary, name="Validate results against the original plan")
+    assert summary.index(budget) < summary.index(check)
     assert check["env"]["READY"] == "${{ inputs.ready_epoch }}"
+    assert check["env"]["ATTEMPT_START"] == "${{ steps.budget.outputs.start }}"
     assert '--run-attempt "$GITHUB_RUN_ATTEMPT"' in check["run"]
+    assert '--attempt-start "$ATTEMPT_START"' in check["run"]
 
 
 def test_reuse_checks_planned_job_results():

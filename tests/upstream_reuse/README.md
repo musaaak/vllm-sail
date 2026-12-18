@@ -109,9 +109,10 @@ Aim for less than 10 minutes on CPU and 20 minutes overall. The PR gate
 enforces a 30-minute maximum, including transfer and summary. Each PR job
 stores its execution attempt and budget start in `attempt.json` alongside the
 shard reports. On a partial retry, inherited shards keep their original limits.
-The summary uses the latest attempt that actually ran tests. Rerunning only
-the summary cannot reset the limit. If only the summary exceeded the limit,
-a maintainer with write access can start a fresh run with `/ci run`.
+When only the summary reruns, the budget still includes the time from the
+latest test attempt's budget start through the last shard completion. It also
+includes queueing, transfer and summary time from the start of the current
+workflow attempt. The wait between those two intervals is excluded.
 `elapsed_s` and `wheel_to_tests_s` always measure from wheel readiness.
 `budget_elapsed_s` measures the active PR window.
 
