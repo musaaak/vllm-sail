@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 
 import torch
@@ -17,7 +18,9 @@ _AFFECTED = ">=0.33.0,<0.34.0"
 _MODULE = "vllm.model_executor.layers.indexer_topk"
 _SPARSE_MODULE = "vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits"
 _REASON = "PPU SM89 uses the SAIL BF16 DeepSelect wheel instead of vllm._deepselect_C."
-_REMOVE_WHEN = "vLLM exposes a platform-selectable DeepSelect provider and capability hook."
+_REMOVE_WHEN = (
+    "vLLM exposes a platform-selectable DeepSelect provider and capability hook."
+)
 
 _original_has = _sparse.has_deep_select
 _original_stride = _topk.get_deep_select_stride_requirement
@@ -180,8 +183,6 @@ def _rebind_consumers():
                 )(replacement)
 
 
-
-
 @patch(
     _MODULE,
     "SparseIndexerTopk._cooperative_constraints",
@@ -216,3 +217,81 @@ def _cooperative_constraints(self, logits, topk_tokens, num_rows):
 
 
 _rebind_consumers()
+
+
+# QSA dispatches directly, bypassing SparseIndexerTopk's capability checks.
+# The experimental Qwen package is absent in some 0.33 builds.
+_QSA = "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer"
+try:
+    _has_qsa = importlib.util.find_spec(_QSA) is not None
+except ModuleNotFoundError:
+    _has_qsa = False
+
+if (
+    _has_qsa
+    and current_platform.is_ppu()
+    and current_platform.is_device_capability((9, 0))
+):
+
+    @patch(
+        _QSA,
+        "_topk",
+        reason="QSA selects cooperative_topk on PPU 1.7, which only provides persistent_topk.",
+        affected_versions=_AFFECTED,
+        remove_when="QSA checks for a registered cooperative_topk implementation.",
+    )
+    def _qsa_topk(
+        logits: torch.Tensor,
+        visible_blocks: torch.Tensor,
+        token_topk: int,
+        compress_ratio: int,
+        block_indices: torch.Tensor,
+        topk_workspace: torch.Tensor,
+    ) -> None:
+        torch.ops._C.persistent_topk(
+            logits,
+            visible_blocks,
+            block_indices,
+            topk_workspace,
+            token_topk // compress_ratio,
+            logits.shape[1],
+        )
+
+    _HC = "vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu"
+    _HC_REASON = (
+        "PPU lacks the NVIDIA CuTe DSL HC kernel. Use the unfused projection and SiLU."
+    )
+    _HC_REMOVE = "The HC fused kernel dispatch checks for native PPU support."
+
+    @patch(
+        _HC,
+        "request_hc_down_silu_warmup",
+        reason=_HC_REASON,
+        affected_versions=_AFFECTED,
+        remove_when=_HC_REMOVE,
+    )
+    def _skip_hc_warmup(m_values, rank, hc, k):
+        return None
+
+    @patch(
+        _HC,
+        "hc_down_silu",
+        reason=_HC_REASON,
+        affected_versions=_AFFECTED,
+        remove_when=_HC_REMOVE,
+    )
+    def _hc_down_silu(x, weight, rank, hc):
+        from vllm.models.qwen4_exp.nvidia.hyperconnection import hc_silu
+
+        projected = torch.nn.functional.linear(x, weight)
+        return hc_silu(projected[:, :rank], hc), projected[:, rank : rank + hc]
+
+    @patch(
+        "vllm.models.qwen4_exp.nvidia.low_latency_gemm",
+        "enable_qwen4_exp_low_latency_gemm",
+        reason="SM90 skinny GEMM plans require NVIDIA CuTe DSL kernels on small batches.",
+        affected_versions=_AFFECTED,
+        remove_when="Skinny GEMM dispatch accounts for PPU support.",
+    )
+    def _keep_native_linear(module, dtype):
+        return None
