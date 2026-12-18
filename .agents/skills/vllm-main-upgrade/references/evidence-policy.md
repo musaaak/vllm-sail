@@ -40,7 +40,7 @@ The policy declares:
   must be disjoint and together equal all actual excluded device IDs. Use an
   empty map when there are no hardware exclusions. Unexpected exclusions fail.
   Preserve failures in separate attempts.
-- `cpu`: all four versions, each with a `proof` path and an `xml` key. Proofs must
+- `cpu`: a Python `3.12` entry with a `proof` path and an `xml` key. Proofs must
   bind the exact commits, counts, XML and absent Torch/vLLM environments. The
   acceptance summary must reference those same proofs and raw artifacts.
 - `source_proofs`: `{file, status, expected}` records for exact-source and native

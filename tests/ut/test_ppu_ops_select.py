@@ -613,6 +613,56 @@ def test_fp8_linear_requires_deepgemm_on_ppu15(selector, config):
 
 
 @pytest.mark.parametrize(
+    "changed_paths",
+    [
+        ["vllm_sail/patch/enhancement/models/hy_v4_flash.py"],
+        ["tests/e2e/test_hy_v4_flash.py"],
+        [
+            "vllm_sail/patch/enhancement/models/hy_v4_flash.py",
+            "tests/e2e/test_hy_v4_flash.py",
+        ],
+    ],
+)
+def test_hy4_flash_explicit_catalog_routes_only_to_m890(
+    selector, config, changed_paths
+):
+    test_file = "tests/e2e/test_hy_v4_flash.py"
+    assert [t for t in config["test_catalog"] if t["test"] == test_file] == [
+        {
+            "id": "hy4-flash",
+            "test": test_file,
+            "boards": ["ppu15"],
+            "requires": [
+                "deep_gemm",
+                "flash_mla",
+                "torch",
+                "triton",
+                "vllm",
+                "vllm_sail",
+            ],
+            "board_overrides": {},
+        }
+    ]
+    result = selector.select_tests(config, changed_paths, **OPTIONS)
+    assert result["mode"] == "subset"
+    assert result["test_ids"] == ["hy4-flash"]
+    assert result["files"] == [test_file]
+    assert selector.route_tests(config, result["test_ids"]) == {
+        "groups": [
+            {
+                "group_id": "ppu15-0",
+                "board": "ppu15",
+                "test_ids": ["hy4-flash"],
+                "files": [test_file],
+            }
+        ],
+        "matrix": {
+            "include": [{"group_id": "ppu15-0", "board": "ppu15", "nproc_per_node": 1}]
+        },
+    }
+
+
+@pytest.mark.parametrize(
     "changed_path",
     [
         "tests/e2e/test_mxfp8_emulation.py",

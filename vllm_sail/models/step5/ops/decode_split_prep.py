@@ -55,7 +55,7 @@ def _split_supported_sm80(
         or query.dtype != torch.bfloat16
         or not query.is_cuda
         or key.dtype != query.dtype
-        or weights.dtype != torch.float32
+        or weights.dtype not in (torch.float32, torch.bfloat16)
         or cos_sin_cache.ndim != 2
         or cos_sin_cache.shape[1] != 32
         or cos_sin_cache.dtype != query.dtype
@@ -181,7 +181,7 @@ def _split_supported(
         or float(zero_centered) != 1.0
         or query.dtype != torch.bfloat16
         or key.dtype != query.dtype
-        or weights.dtype != torch.float32
+        or weights.dtype not in (torch.float32, torch.bfloat16)
         or main_kc.dtype in (torch.uint8, torch.float8_e4m3fn)
         or query.stride(1) != 1
         or key.stride(1) != 1

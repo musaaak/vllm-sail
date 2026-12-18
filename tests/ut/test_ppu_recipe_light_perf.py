@@ -916,8 +916,11 @@ def test_light_perf_selects_baseline_chip_for_matching_devices(modules):
         (105, 0, "PASS", "not_applicable"),
         (105.00001, 0, "FAIL", "light_perf_regression"),
         (106, 0.10, "FAIL", "light_perf_regression"),
-        (104, 0.16, "UNSTABLE", "light_perf_measurement_unstable"),
-        (106, 0.16, "FAIL", "light_perf_regression"),
+        (104, 0.16, "PASS", "not_applicable"),
+        (105, 0.35, "PASS", "not_applicable"),
+        (105.00001, 0.35, "FAIL", "light_perf_regression"),
+        (104, 0.35001, "UNSTABLE", "light_perf_measurement_unstable"),
+        (106, 0.35001, "FAIL", "light_perf_regression"),
     ],
 )
 def test_light_perf_regression_threshold(
@@ -1253,6 +1256,11 @@ def test_light_perf_ignores_recovered_oom_warning(tmp_path, modules):
         ("light_perf:deepseek-v4.1-flash", False, False, False, True),
         ("", True, False, False, False),
         ("", True, True, False, True),
+        ("", False, True, False, True),
+        ("recipe:all", False, True, False, True),
+        ("recipe:all", False, True, True, False),
+        ("", False, True, True, False),
+        ("recipe:deepseek-v4.1-flash", False, True, False, False),
         ("recipe:deepseek-v4.1-flash", False, False, False, False),
         ("recipe:all", False, False, False, False),
         ("", False, False, True, False),
@@ -1281,6 +1289,7 @@ def test_nightly_selection(
     subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env, check=True)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert values["light_perf_models"] == (POLICY.stem if light_perf else "")
+    assert bool(values.get("light_perf_keys")) == light_perf
     if models.startswith("light_perf:"):
         assert not values.get("matrix") and values.get("run_recipe") != "true"
         assert values.get("run_recipe_810e") != "true"

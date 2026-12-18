@@ -24,6 +24,8 @@ LIGHT_PERF_FILES = (
     "image-stack.json",
     "results/commands.json",
     "results/measurement.json",
+    "results/forward.json",
+    "results/forward.log",
     "results/prefill.json",
     "results/prefill.log",
 )

@@ -42,7 +42,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
 )
 from vllm.platforms import current_platform
-from vllm.utils.import_utils import has_deep_gemm
 
 import vllm_sail.envs as ppu_envs
 from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
@@ -113,76 +112,6 @@ def _downcast_mxfp4_act(act_out: torch.Tensor, axis: int = 1):
             act_out, axis=axis, scale_format=ScaleFormat.UINT8_ROW_MAJOR
         )
     return downcast_to_mxfp4(act_out, axis=axis)
-
-
-def _valid_deep_gemm_shape(M: int, N: int, K: int) -> bool:
-    align, align_k = get_mk_alignment_for_contiguous_layout()
-    return align <= M and N % align == 0 and K % align_k == 0
-
-
-def _valid_deep_gemm(
-    hidden_states: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
-) -> bool:
-    """
-    Check if the given problem size is supported by the DeepGemm grouped
-    gemm kernel.  All of M, N, K and the quantization block_shape must be
-    aligned by `dg.get_m_alignment_for_contiguous_layout()`.
-    """
-    if not has_deep_gemm():
-        logger.debug_once("DeepGemm disabled: deep_gemm not available.")
-        return False
-
-    _M = hidden_states.size(0)
-    _, K, N = w2.size()
-
-    if (current_platform.is_device_capability((8, 0))) and (
-        w1.dtype in [torch.float8_e4m3fn] or w2.dtype in [torch.float8_e4m3fn]
-    ):
-        logger.debug_once(
-            "DeepGemm disabled: invalid weight dtype(s). w1.dtype: %s, w2.dtype: %s on sm80",
-            w1.dtype,
-            w2.dtype,
-        )
-        return False
-
-    if w1.dtype not in [
-        torch.float32,
-        torch.float16,
-        torch.bfloat16,
-        torch.int8,
-        torch.uint8,
-        torch.float8_e4m3fn,
-    ] or w2.dtype not in [
-        torch.float32,
-        torch.float16,
-        torch.bfloat16,
-        torch.int8,
-        torch.uint8,
-        torch.float8_e4m3fn,
-    ]:
-        logger.debug_once(
-            "DeepGemm disabled: invalid weight dtype(s). w1.dtype: %s, w2.dtype: %s",
-            w1.dtype,
-            w2.dtype,
-        )
-        return False
-
-    if (
-        not hidden_states.is_contiguous()
-        or not w1.is_contiguous()
-        or not w2.is_contiguous()
-    ):
-        logger.debug_once(
-            "DeepGemm disabled: weights or activations not contiguous. "
-            "hidden_states.is_contiguous(): %s, w1.is_contiguous(): %s, "
-            "w2.is_contiguous(): %s",
-            hidden_states.is_contiguous(),
-            w1.is_contiguous(),
-            w2.is_contiguous(),
-        )
-        return False
-
-    return True
 
 
 def _deepgemm_act_mul(
@@ -351,7 +280,7 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
         )
 
     @staticmethod
-    def _supports_bias() -> bool:
+    def _supports_expert_bias() -> bool:
         return False
 
     def supports_expert_map(self) -> bool:
@@ -935,7 +864,7 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
-    def _supports_bias() -> bool:
+    def _supports_expert_bias() -> bool:
         # The unified PPU 1.7 contiguous entry has no bias epilogue and the
         # wrapper raises on bias; reject biased MXFP4 at selection on unified
         # V900 so biased models (e.g. GPT-OSS) fall to a portable backend
@@ -1318,7 +1247,7 @@ class PPUDeepGemmExpertsMXFP4W4A8(mk.FusedMoEExpertsModular):
         )
 
     @staticmethod
-    def _supports_bias() -> bool:
+    def _supports_expert_bias() -> bool:
         return False
 
     def supports_expert_map(self) -> bool:

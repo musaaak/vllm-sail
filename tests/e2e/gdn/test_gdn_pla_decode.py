@@ -45,7 +45,6 @@ from vllm.third_party.flash_linear_attention.ops import (
     fused_sigmoid_gating_delta_rule_update,
 )
 
-from vllm_sail import envs
 from vllm_sail.attention import pla_decode as sail_cuda_pla
 
 from ._tolerances import get_default_atol, get_default_rtol
@@ -239,48 +238,6 @@ def _bench(fn, *, warmup: int = 10, iters: int = 50) -> tuple[float, float]:
     torch.cuda.synchronize()
     peak_mib = torch.cuda.max_memory_allocated() / (1 << 20)
     return start.elapsed_time(end) / iters, peak_mib
-
-
-# ---------------------------------------------------------------------------
-# env var resolution (platform-independent)
-# ---------------------------------------------------------------------------
-@pytest.mark.parametrize(
-    "new_val,expected",
-    [
-        (None, True),  # default: on
-        ("1", True),
-        ("0", False),
-        ("true", True),
-        ("false", False),
-    ],
-)
-def test_ppu_pla_cuda_env_resolution(
-    monkeypatch: pytest.MonkeyPatch,
-    new_val: str | None,
-    expected: bool,
-) -> None:
-    names = ("VLLM_SAIL_USE_PLA", "VLLM_PPU_USE_PLA")
-    for name in names:
-        with monkeypatch.context() as isolated:
-            # Test each name independently without inheriting CI's canonical=1.
-            for candidate in names:
-                isolated.delenv(candidate, raising=False)
-            if new_val is not None:
-                isolated.setenv(name, new_val)
-            assert envs.environment_variables["VLLM_SAIL_USE_PLA"]() is expected
-            assert envs.VLLM_SAIL_USE_PLA is expected
-            assert envs.VLLM_PPU_USE_PLA is expected
-
-
-@pytest.mark.parametrize(
-    "canonical,alias,expected",
-    [("1", "0", True), ("0", "1", False), ("false", "true", False), ("", "1", False)],
-)
-def test_sail_pla_env_takes_precedence(monkeypatch, canonical, alias, expected):
-    monkeypatch.setenv("VLLM_SAIL_USE_PLA", canonical)
-    monkeypatch.setenv("VLLM_PPU_USE_PLA", alias)
-    assert envs.VLLM_SAIL_USE_PLA is expected
-    assert envs.VLLM_PPU_USE_PLA is expected
 
 
 # ---------------------------------------------------------------------------

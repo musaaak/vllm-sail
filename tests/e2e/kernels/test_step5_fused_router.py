@@ -68,6 +68,57 @@ def test_step5_fused_router(monkeypatch, rows, renormalize):
         )
 
 
+@pytest.mark.parametrize("rows", [16, 64])
+@pytest.mark.parametrize("renormalize", [False, True])
+@pytest.mark.parametrize("scaling", [1.0, 2.0])
+@pytest.mark.parametrize("with_padding", [False, True])
+def test_fused_router_preserves_small_probabilities(
+    monkeypatch, rows, renormalize, scaling, with_padding
+):
+    """偏置只参与选专家，不能使原始小概率权重归零。"""
+    import torch
+    from vllm.platforms import current_platform
+
+    import vllm_sail
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+        pytest.skip("Requires an M890 PPU")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_FUSED_ROUTER", "1")
+    vllm_sail.register_out_of_tree()
+    from vllm_sail.models.step5.ops import fused_router
+
+    monkeypatch.setattr(fused_router, "get_moe_padding_mask", lambda _: None)
+    x = torch.zeros(rows, 4096, device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = 1
+    bf16_weight = torch.zeros(352, 4096, device="cuda", dtype=torch.bfloat16)
+    bf16_weight[:, 0] = -20
+    bias = torch.zeros(352, device="cuda", dtype=torch.float32)
+    bias[:8] = 0.1
+    padding = None
+    if with_padding:
+        padding = torch.zeros(rows, device="cuda", dtype=torch.bool)
+        padding[-1] = True
+    actual_w, actual_i = torch.ops.vllm.ppu_step5_fused_router(
+        x, bf16_weight.float(), bf16_weight, bias, renormalize, scaling, padding
+    )
+    expected_i = torch.arange(8, device="cuda").expand(rows, 8).clone()
+    probs = torch.full((rows, 352), -20.0, device="cuda").sigmoid()
+    expected_w = probs.gather(1, expected_i)
+    if renormalize:
+        expected_w /= expected_w.sum(dim=1, keepdim=True) + 1e-20
+    expected_w *= scaling
+    if padding is not None:
+        expected_i[padding] = -1
+        expected_w[padding] = 0
+    torch.testing.assert_close(actual_i, expected_i, atol=0, rtol=0)
+    torch.testing.assert_close(actual_w, expected_w, atol=0, rtol=2e-5)
+    if renormalize:
+        expected_sum = torch.full((rows,), scaling, device="cuda")
+        if padding is not None:
+            expected_sum[padding] = 0
+        torch.testing.assert_close(actual_w.sum(dim=1), expected_sum, atol=0, rtol=2e-5)
+
+
 @pytest.mark.parametrize("rows", [32, 128, 1280])
 @pytest.mark.parametrize("renormalize", [False, True])
 @pytest.mark.parametrize("explicit_padding", [False, True])

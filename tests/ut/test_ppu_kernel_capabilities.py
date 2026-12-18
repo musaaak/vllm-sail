@@ -239,6 +239,7 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
                 kNvfp4Dynamic="nvfp4",
                 kFp8DynamicTokenSym="dynamic_fp8",
                 kFp8Dynamic128Sym="block_fp8",
+                kInt8DynamicTokenSym="dynamic_int8",
                 fused_allreduce_gemma_rms_norm_quant=compute,
                 tensor_model_parallel_all_reduce=allreduce,
                 gemma_add_rms_norm_quant=norm_quant,
@@ -1323,7 +1324,8 @@ def test_deepep_factory_uses_bound_globals_and_quantized_protocol(
     assert provider.maybe_make_prepare_finalize(moe, None) == "original"
 
 
-def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
+@pytest.fixture
+def pla_prefill_resolver(modules):
     ns = types.SimpleNamespace
     platform = ns(ppu=True, is_ppu=lambda: platform.ppu)
     modules("vllm.platforms", current_platform=platform)
@@ -1335,6 +1337,13 @@ def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
     )
     env = modules("vllm_sail.envs", VLLM_SAIL_USE_PLA=False)
     resolver = load_patch("vllm_sail/attention/pla_prefill.py")
+    return resolver, env, platform
+
+
+def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(
+    modules, pla_prefill_resolver
+):
+    resolver, env, platform = pla_prefill_resolver
     assert resolver.get_sail_cuda_pla_prefill_fwd() is None
     assert not resolver._resolved
 
@@ -1352,6 +1361,34 @@ def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
     env.VLLM_SAIL_USE_PLA = True
     platform.ppu = False
     assert resolver.get_sail_cuda_pla_prefill_fwd() is None
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "pla-1.2"])
+def test_pla_prefill_preserves_dense_state_contract(
+    modules, pla_prefill_resolver, legacy
+):
+    resolver, env, _ = pla_prefill_resolver
+    env.VLLM_SAIL_USE_PLA = True
+    state = object()
+
+    def legacy_kernel(*, output_final_state):
+        return state if output_final_state else None
+
+    def kernel(*, output_final_state, is_inference=True):
+        # PLA 1.2 returns an empty tensor for both settings in inference mode.
+        if is_inference:
+            return ()
+        return legacy_kernel(output_final_state=output_final_state)
+
+    modules(
+        "pla.prefill.flashqla",
+        chunk_gated_delta_rule_fwd=legacy_kernel if legacy else kernel,
+    )
+    modules("pla.prefill.flashqla.ops", SUPPORTED_HEAD_CONFIGS=frozenset({(8, 4)}))
+    fwd = resolver.get_sail_cuda_pla_prefill_fwd()
+    assert fwd(output_final_state=True) is state
+    assert fwd(output_final_state=False) is None
+    assert resolver.get_sail_cuda_pla_prefill_fwd() is fwd
 
 
 @pytest.mark.parametrize(
@@ -2534,14 +2571,18 @@ def test_glm_mega_admission_is_consistent_for_preloaded_model_classes(
         MegaMoEActivation=object,
     )
     modules("vllm.models.glm5next.nvidia.mega_moe", Glm5NextMegaMoEExperts=object)
-    cls = type("Glm5NextMoE", (), {"_init_mega_moe_experts": original})
+    cls = type(
+        "Glm5NextMoE",
+        (),
+        {"_init_mega_moe_experts": original, "forward": lambda *args, **kwargs: None},
+    )
     model = modules("vllm.models.glm5next.common.model", Glm5NextMoE=cls)
     captured = model.Glm5NextMoE if preloaded else None
     patch_module = load_patch("vllm_sail/patch/enhancement/models/glm5_next.py")
     captured = captured if preloaded else model.Glm5NextMoE
     owner = captured()
     config = ns(parallel_config=ns(enable_expert_parallel=False))
-    expected = "SAIL MegaMoE only supports MXFP4" if ppu else "requires expert parallel"
+    expected = "requires expert parallel"
     with pytest.raises(NotImplementedError, match=expected):
         owner._init_mega_moe_experts(config, object(), object(), "model.layers.45.mlp")
     assert patch_module._upstream_init_mega_moe_experts is original

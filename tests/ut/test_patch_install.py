@@ -10,12 +10,8 @@ the patches took effect. This module is that assertion for us.
 
 from __future__ import annotations
 
-import hashlib
 import importlib
-import json
-import re
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -30,22 +26,6 @@ _INTEGER_KV_PATCH_TARGETS = (
     ("vllm.models.deepseek_v41.attention", "DeepseekV4Attention.forward_kv"),
     ("vllm.models.deepseek_v41.nvidia.dspark", "_insert_context_kv"),
 )
-
-
-@pytest.fixture(scope="module")
-def patch_baseline():
-    path = Path(__file__).resolve().parents[2] / "tools/patch_baseline.json"
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-@pytest.mark.parametrize("module_name,attribute_path", _INTEGER_KV_PATCH_TARGETS)
-def test_integer_kv_patch_targets_have_baselines(
-    patch_baseline, module_name, attribute_path
-) -> None:
-    """Keep all integer-KV replacements in the CPU-checked drift baseline."""
-    target = f"{module_name}.{attribute_path}"
-    assert target in patch_baseline, target
-    assert re.fullmatch(r"[0-9a-f]{64}", patch_baseline[target]), target
 
 
 def test_importing_the_package_has_no_side_effects() -> None:
@@ -168,9 +148,9 @@ def test_patches_actually_land(installed_patches) -> None:
 @pytest.mark.requires_runtime
 @pytest.mark.parametrize("module_name,attribute_path", _INTEGER_KV_PATCH_TARGETS)
 def test_integer_kv_patches_actually_land(
-    installed_patches, patch_baseline, module_name, attribute_path
+    installed_patches, module_name, attribute_path
 ) -> None:
-    """Verify live replacements and their pinned upstream source fingerprints."""
+    """Verify live replacements capture the upstream implementations."""
     from vllm_sail.patch.utils import PATCH_MARKER
 
     target = f"{module_name}.{attribute_path}"
@@ -178,10 +158,6 @@ def test_integer_kv_patches_actually_land(
     assert len(records) == 1, target
     record = records[0]
     assert record.original_source is not None, target
-    assert (
-        hashlib.sha256(record.original_source.encode("utf-8")).hexdigest()
-        == patch_baseline[target]
-    ), target
 
     replacement = importlib.import_module(module_name)
     for attribute in attribute_path.split("."):

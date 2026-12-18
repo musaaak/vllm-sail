@@ -1144,3 +1144,28 @@ def test_nightly_version_prefix_is_allowlisted(monkeypatch):
             assert markdown["text"].startswith(f"### {prefix}")
         else:
             assert "masked.example" not in str(markdown)
+
+
+def test_reuse_summary_requires_matching_job_and_module_results(tmp_path):
+    import ppu_notify_nightly as nightly
+
+    job = notify.JobExecution("success", 2, 31, 100)
+    path = tmp_path / "reuse-summary-1-2" / "reuse-summary.json"
+    path.parent.mkdir()
+
+    def collect(outcome="success"):
+        return nightly.reuse_results(tmp_path, "1", job, outcome)
+
+    assert collect()[0]["status"] == "fail"
+    module = {"files": 1, "passed": 3, "failed_files": [], "seconds": 3.7}
+
+    def save():
+        path.write_text(json.dumps({"modules": {"spec_decode": module}, "errors": []}))
+
+    save()
+    assert collect()[0]["model"] == "reuse-spec_decode"
+    assert collect()[0]["status"] == "pass"
+    assert collect("failure")[-1]["status"] == "fail"
+    module["failed_files"] = ["tests/test_failure.py"]
+    save()
+    assert collect()[0]["status"] == "fail"

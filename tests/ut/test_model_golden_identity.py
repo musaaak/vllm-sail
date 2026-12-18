@@ -276,12 +276,6 @@ def test_golden_comparison_fails_on_regression(
 # ---------------------------------------------------------------------------
 
 
-def test_pending_path_naming() -> None:
-    assert runner._pending_path(Path("/g/demo_model_890p.json")) == Path(
-        "/g/demo_model_890p.pending-review.json"
-    )
-
-
 def test_pending_golden_filename_contains_suffix() -> None:
     name = gate.pending_golden_filename("demo_model", "890p")
     assert name == ("accuracy_demo_model_890p.pending-review.json")

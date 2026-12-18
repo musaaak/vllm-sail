@@ -28,7 +28,6 @@ still import this harness only after their real-device guard chain.
 
 from __future__ import annotations
 
-import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
@@ -112,13 +111,6 @@ def bench_kernel(
         starts[index].elapsed_time(stops[index]) * 1000.0 for index in range(iters)
     ]
     return summarize(durations)
-
-
-def wall_time_ms(call: Callable[[], Any]) -> float:
-    """Host wall-clock milliseconds of ``call`` (model-scale measurements)."""
-    start = time.perf_counter()
-    call()
-    return (time.perf_counter() - start) * 1000.0
 
 
 class PerfHarness:

@@ -12,7 +12,6 @@ from vllm.model_executor.layers.fused_moe.utils import count_expert_num_tokens
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
-from vllm_sail import _custom_ops as ops
 from vllm_sail.utils.deep_gemm import (
     dg_has_renamed_entries,
     get_mk_alignment_for_contiguous_layout,
@@ -76,12 +75,6 @@ def apply_expert_map(expert_id, expert_map):
 
 
 @triton.jit
-def round_up_128(x: int) -> int:
-    y = 128
-    return ((x + y - 1) // y) * y
-
-
-@triton.jit
 def _fwd_kernel_ep_scatter_1(
     num_recv_tokens_per_expert,
     expert_start_loc,
@@ -124,135 +117,6 @@ def _fwd_kernel_ep_scatter_1(
             cur_expert,
             mask=mask,
         )
-
-
-@triton.jit
-def _fwd_kernel_ep_scatter_2(
-    total_token_num,
-    expert_start_loc,
-    recv_x,
-    recv_x_stride0,
-    recv_x_stride1,
-    recv_x_scale,
-    recv_x_scale_stride0,
-    recv_x_scale_stride1,
-    recv_topk,
-    recv_topk_stride0,
-    recv_topk_stride1,
-    output_tensor,
-    output_tensor_stride0,
-    output_tensor_stride1,
-    output_tensor_scale,
-    output_tensor_scale_stride0,
-    output_tensor_scale_stride1,
-    output_index,
-    output_index_stride0,
-    output_index_stride1,
-    topk_num: tl.constexpr,
-    expert_map,
-    HAS_EXPERT_MAP: tl.constexpr,
-    HIDDEN_SIZE: tl.constexpr,
-    HIDDEN_SIZE_PAD: tl.constexpr,
-    SCALE_HIDDEN_SIZE: tl.constexpr,
-    SCALE_HIDDEN_SIZE_PAD: tl.constexpr,
-    IS_BLOCK_WISE_QUANT: tl.constexpr,
-):
-    start_token_id = tl.program_id(0)
-    grid_num = tl.num_programs(0)
-
-    offset_in = tl.arange(0, HIDDEN_SIZE_PAD)
-    mask = offset_in < HIDDEN_SIZE
-
-    offset_in_s = tl.arange(0, SCALE_HIDDEN_SIZE_PAD)
-    mask_s = offset_in_s < SCALE_HIDDEN_SIZE
-
-    for token_id in range(start_token_id, total_token_num, grid_num):
-        to_copy = tl.load(recv_x + token_id * recv_x_stride0 + offset_in, mask=mask)
-        if IS_BLOCK_WISE_QUANT:
-            to_copy_s = tl.load(
-                recv_x_scale + token_id * recv_x_scale_stride0 + offset_in_s,
-                mask=mask_s,
-            )
-        else:
-            to_copy_s = tl.load(recv_x_scale + token_id * recv_x_scale_stride0)
-
-        for topk_index in tl.range(0, topk_num, 1, num_stages=4):
-            expert_id = tl.load(recv_topk + token_id * recv_topk_stride0 + topk_index)
-
-            if HAS_EXPERT_MAP:
-                expert_id = apply_expert_map(expert_id, expert_map)
-
-            if expert_id >= 0:
-                dest_token_index = tl.atomic_add(expert_start_loc + expert_id, 1)
-                tl.store(
-                    output_index + token_id * output_index_stride0 + topk_index,
-                    dest_token_index,
-                )
-                output_tensor_ptr = (
-                    output_tensor + dest_token_index * output_tensor_stride0
-                )
-                output_tensor_scale_ptr = (
-                    output_tensor_scale + dest_token_index * output_tensor_scale_stride0
-                )
-                tl.store(output_tensor_ptr + offset_in, to_copy, mask=mask)
-                if IS_BLOCK_WISE_QUANT:
-                    tl.store(
-                        output_tensor_scale_ptr + offset_in_s, to_copy_s, mask=mask_s
-                    )
-                else:
-                    tl.store(output_tensor_scale_ptr, to_copy_s)
-
-
-@triton.jit
-def _fwd_kernel_ep_scatter_2_bf16(
-    total_token_num,
-    expert_start_loc,
-    recv_x,
-    recv_x_stride0,
-    recv_x_stride1,
-    recv_topk,
-    recv_topk_stride0,
-    recv_topk_stride1,
-    output_tensor,
-    output_tensor_stride0,
-    output_tensor_stride1,
-    output_index,
-    output_index_stride0,
-    output_index_stride1,
-    topk_num: tl.constexpr,
-    expert_map,
-    HAS_EXPERT_MAP: tl.constexpr,
-    HIDDEN_SIZE: tl.constexpr,
-    HIDDEN_SIZE_PAD: tl.constexpr,
-):
-    start_token_id = tl.program_id(0)
-    grid_num = tl.num_programs(0)
-
-    offset_in = tl.arange(0, HIDDEN_SIZE_PAD)
-    mask = offset_in < HIDDEN_SIZE
-
-    for token_id_int32 in range(start_token_id, total_token_num, grid_num):
-        token_id = token_id_int32.to(tl.int64)
-        to_copy = tl.load(recv_x + token_id * recv_x_stride0 + offset_in, mask=mask)
-
-        for topk_idx in tl.range(0, topk_num, 1, num_stages=4):
-            topk_index = topk_idx.to(tl.int64)
-            expert_id = tl.load(recv_topk + token_id * recv_topk_stride0 + topk_index)
-
-            if HAS_EXPERT_MAP:
-                expert_id = apply_expert_map(expert_id, expert_map)
-
-            if expert_id >= 0:
-                dest_token_index_int32 = tl.atomic_add(expert_start_loc + expert_id, 1)
-                dest_token_index = dest_token_index_int32.to(tl.int64)
-                tl.store(
-                    output_index + token_id * output_index_stride0 + topk_index,
-                    dest_token_index_int32,
-                )
-                output_tensor_ptr = (
-                    output_tensor + dest_token_index * output_tensor_stride0
-                )
-                tl.store(output_tensor_ptr + offset_in, to_copy, mask=mask)
 
 
 @triton.jit
@@ -425,20 +289,6 @@ def ep_scatter(
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
     )
 
-    # FIXME(kai): cause crash for dsv4 flash base
-    if 0 and expert_map is None and recv_x.dtype != torch.uint8:
-        # cuda kernel do not support uint8 for mxfp4
-        ops.ep_scatter_2_cuda(
-            recv_x,
-            recv_x_scale,
-            recv_topk,
-            expert_start_loc,
-            output_tensor,
-            output_index,
-            output_tensor_scale,
-            (recv_x_scale is not None),
-        )
-
     def grid(meta):
         return (recv_x.shape[0],)
 
@@ -483,68 +333,6 @@ def ep_scatter(
         num_stages=3,
         num_warps=8,
     )
-    return
-
-    # keep codes only for debug
-    grid = min(recv_topk.shape[0], 1024 * 8)
-
-    if is_block_wise_quant or is_channel_wise_quant:
-        _fwd_kernel_ep_scatter_2[(grid,)](
-            recv_topk.shape[0],
-            expert_start_loc,
-            recv_x,
-            recv_x.stride(0),
-            recv_x.stride(1),
-            recv_x_scale,
-            recv_x_scale.stride(0),
-            recv_x_scale.stride(1),
-            recv_topk,
-            recv_topk.stride(0),
-            recv_topk.stride(1),
-            output_tensor,
-            output_tensor.stride(0),
-            output_tensor.stride(1),
-            output_tensor_scale,
-            output_tensor_scale.stride(0),
-            output_tensor_scale.stride(1),
-            output_index,
-            output_index.stride(0),
-            output_index.stride(1),
-            topk_num=recv_topk.shape[1],
-            expert_map=expert_map,
-            HAS_EXPERT_MAP=expert_map is not None,
-            num_warps=num_warps,
-            HIDDEN_SIZE=hidden_size,
-            HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
-            SCALE_HIDDEN_SIZE=hidden_size // BLOCK_D,
-            SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size // BLOCK_D),
-            IS_BLOCK_WISE_QUANT=is_block_wise_quant,
-        )
-        return
-
-    _fwd_kernel_ep_scatter_2_bf16[(grid,)](
-        recv_topk.shape[0],
-        expert_start_loc,
-        recv_x,
-        recv_x.stride(0),
-        recv_x.stride(1),
-        recv_topk,
-        recv_topk.stride(0),
-        recv_topk.stride(1),
-        output_tensor,
-        output_tensor.stride(0),
-        output_tensor.stride(1),
-        output_index,
-        output_index.stride(0),
-        output_index.stride(1),
-        topk_num=recv_topk.shape[1],
-        expert_map=expert_map,
-        HAS_EXPERT_MAP=expert_map is not None,
-        num_warps=num_warps,
-        HIDDEN_SIZE=hidden_size,
-        HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
-    )
-    return
 
 
 @triton.jit

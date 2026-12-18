@@ -248,7 +248,7 @@ cd /tmp
 unset PYTHONPATH
 
 record_phase platform_check
-python - "${RESULTS_DIR}" "${SKIP_WHEEL_INSTALL}" "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" "${PPU_CI_RUNTIME_IMAGE_ID:-}" <<'PY'
+python - "${RESULTS_DIR}" "${SKIP_WHEEL_INSTALL}" "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" "${PPU_CI_RUNTIME_IMAGE_ID:-}" "${image_stack}" <<'PY'
 import json
 import re
 import sys
@@ -266,19 +266,17 @@ assert current_platform.is_ppu(), f"expected PPU platform, got {current_platform
 assert torch.cuda.is_available(), "PPU device required"
 
 results_dir, skip_wheel_install, image_digest, image_id = sys.argv[1:5]
+image_stack_arg = sys.argv[5] if len(sys.argv) > 5 else ""
 SAFE_VERSION_RE = re.compile(
     r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}(?:\+[A-Za-z0-9_-]{1,24})?"
 )
 BASE_VERSION_RE = re.compile(
     r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}"
 )
+SAFE_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
-def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
-    try:
-        value = metadata.version(dist_name)
-    except metadata.PackageNotFoundError:
-        value = fallback
+def sanitize_version(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     if SAFE_VERSION_RE.fullmatch(value):
@@ -290,6 +288,14 @@ def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
     return None
 
 
+def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
+    try:
+        value = metadata.version(dist_name)
+    except metadata.PackageNotFoundError:
+        value = fallback
+    return sanitize_version(value)
+
+
 versions = {
     "vllm": safe_version("vllm", getattr(vllm, "__version__", None)),
     "vllm_sail": safe_version("vllm-sail", getattr(vllm_sail, "__version__", None)),
@@ -298,6 +304,16 @@ versions = {
 if not versions["vllm"] or not versions["vllm_sail"]:
     raise SystemExit("Unable to determine installed vllm/vllm_sail versions")
 
+stack_data = {}
+if image_stack_arg and Path(image_stack_arg).is_file():
+    stack_data = json.loads(Path(image_stack_arg).read_text(encoding="utf-8"))
+for pkg_name, pkg_ver in (stack_data.get("packages") or {}).items():
+    if not versions.get(pkg_name):
+        versions[pkg_name] = sanitize_version(pkg_ver)
+for pkg_name in ("flashinfer-python", "flashinfer", "sailify"):
+    if not versions.get(pkg_name):
+        versions[pkg_name] = safe_version(pkg_name)
+
 fingerprint = {
     "schema": 1,
     "install_mode": "prebuilt_image" if skip_wheel_install == "true" else "wheel_overlay",
@@ -305,6 +321,11 @@ fingerprint = {
     "runtime_image_id": image_id if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) else None,
     "versions": {k: v for k, v in versions.items() if v is not None},
 }
+for sha_key in ("sdk_sha256", "torch_sha256"):
+    raw_sha = stack_data.get(sha_key)
+    if isinstance(raw_sha, str) and SAFE_SHA256_RE.fullmatch(raw_sha):
+        fingerprint[sha_key] = raw_sha
+
 results_path = Path(results_dir)
 (results_path / "runtime-fingerprint.json").write_text(
     json.dumps(fingerprint, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -315,6 +336,9 @@ if provenance_path.is_file() and not provenance_path.is_symlink():
     provenance["runtime_versions"] = fingerprint["versions"]
     if fingerprint["runtime_image_digest"]:
         provenance["runtime_image_digest"] = fingerprint["runtime_image_digest"]
+    for sha_key in ("sdk_sha256", "torch_sha256"):
+        if fingerprint.get(sha_key):
+            provenance[sha_key] = fingerprint[sha_key]
     provenance_path.write_text(
         json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -373,6 +397,15 @@ python "${ROOT_DIR}/scripts/ci/ppu_recipe.py" validate --all --require-vllm-pars
 if [[ "${TIER}" == "light_perf" ]]; then
     record_phase light_perf_measurement
     capture_args=()
+    if [[ -n "${PRESET}" ]]; then
+        capture_args+=(--preset "${PRESET}")
+    fi
+    if [[ -n "${PPU_LIGHT_PERF_PRESETS:-}" ]]; then
+        capture_args+=(--presets "${PPU_LIGHT_PERF_PRESETS}")
+    fi
+    if [[ -n "${PPU_LIGHT_PERF_CAPTURE_CASES:-}" ]]; then
+        capture_args+=(--capture-cases "${PPU_LIGHT_PERF_CAPTURE_CASES}")
+    fi
     if [[ -s "${assets_map}" ]]; then
         mv -- "${assets_map}" "${RESULTS_DIR}/checkpoint-assets.json"
         capture_args+=(--assets-map "${RESULTS_DIR}/checkpoint-assets.json")

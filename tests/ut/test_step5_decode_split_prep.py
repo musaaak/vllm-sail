@@ -90,6 +90,7 @@ def _args(
     cache_dtype=None,
     q_dtype=None,
     sm80=False,
+    weights_dtype="f32",
 ):
     bf16, f32, i64 = dtypes["bf16"], dtypes["f32"], dtypes["i64"]
     cache_dtype = bf16 if cache_dtype is None else cache_dtype
@@ -118,7 +119,7 @@ def _args(
     return (
         _tensor(bf16, (tokens, heads * 256)),
         _tensor(bf16, (tokens, 256)),
-        _tensor(f32, (tokens, heads)),
+        _tensor(dtypes[weights_dtype], (tokens, heads)),
         _tensor(bf16, (256,)),
         _tensor(bf16, (256,)),
         _tensor(bf16, (256,)),
@@ -137,6 +138,16 @@ def _args(
 def test_eligible_decode_shape_splits():
     gate, dtypes = _load_gate()
     assert gate(*_args(dtypes))
+
+
+@pytest.mark.parametrize("sm80", [False, True])
+@pytest.mark.parametrize(
+    "weights_dtype, supported",
+    [("f32", True), ("bf16", True), ("f16", False), ("fp8", False), ("i64", False)],
+)
+def test_split_weights_dtype_contract(sm80, weights_dtype, supported):
+    gate, dtypes = _load_gate(cap80=sm80, cap89=not sm80)
+    assert gate(*_args(dtypes, sm80=sm80, weights_dtype=weights_dtype)) is supported
 
 
 @pytest.mark.parametrize(

@@ -1637,6 +1637,14 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
         ],
         [{"filename": "vllm_sail/patch/README.md", "status": "modified"}],
         [
+            {
+                "filename": ".github/workflows/publish-public-wiki.yaml",
+                "status": "modified",
+            },
+            {"filename": "scripts/ci/public_docs.py", "status": "modified"},
+            {"filename": "tests/ut/test_public_docs.py", "status": "modified"},
+        ],
+        [
             {"filename": "tools/render_env_docs.py", "status": "modified"},
             {
                 "filename": "docs/user_guide/environment_variables.md",
@@ -1677,6 +1685,7 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
         [{"filename": ".github/workflows/ut.yaml", "status": "modified"}],
         [{"filename": "tests/ppu/AUTHORING.md", "status": "modified"}],
         [{"filename": "tests/ppu/README.md", "status": "modified"}],
+        [{"filename": "tests/upstream_reuse/README.md", "status": "modified"}],
         [{"filename": "THIRD_PARTY_NOTICES.md", "status": "modified"}],
         [{"filename": "LICENSES/PyTorch.txt", "status": "modified"}],
         [
@@ -1723,7 +1732,7 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
     "filename,expected_skip",
     [
         ("docs/guide.md", "true"),
-        ("tests/upstream_reuse/REUSE_MANIFEST.toml", "false"),
+        ("tests/upstream_reuse/modules/kv_cache.json", "false"),
     ],
 )
 def test_validate_without_github_sha_degrades_safely(
@@ -2057,11 +2066,8 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
         "scripts/ci/ppu_runtime_container.sh",
         "scripts/ci/ppu_image_stack.py",
         "scripts/ci/ppu_ci_deps.sh",
-        "tests/upstream_reuse/REUSE_MANIFEST.toml",
-        "tests/upstream_reuse/conftest.py",
-        "tests/upstream_reuse/_reuse_harness.py",
-        "tests/upstream_reuse/test_reuse_direct.py",
-        "tests/upstream_reuse/test_reuse_adapted.py",
+        "scripts/ci/ppu_upstream_reuse.py",
+        "scripts/ci/ppu_reuse_runner.py",
     ],
 )
 def test_reuse_acceptance_inputs_are_in_the_ci_equivalence_inventory(path):
@@ -3458,7 +3464,7 @@ def test_validate_rejects_control_char_repo_path(github_output):
 
 
 @pytest.mark.parametrize(
-    "path", ["tests/ppu/README.md", "tests/upstream_reuse/REUSE_MANIFEST.toml"]
+    "path", ["tests/ppu/README.md", "tests/upstream_reuse/modules/kv_cache.json"]
 )
 def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     path, github_output
@@ -3509,9 +3515,13 @@ REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
     "extra_path,expected",
     [
         (None, "true"),
-        ("tests/upstream_reuse/config_fixtures/org/model/config.json", "true"),
+        ("tests/upstream_reuse/modules/prefix_caching.json", "true"),
+        ("tests/upstream_reuse/modules/new_module.json", "true"),
+        ("tests/upstream_reuse/modules/invalid-name.json", "false"),
+        ("tests/upstream_reuse/modules/spec_decode.json.bak", "false"),
+        ("tests/upstream_reuse/config_fixtures/org/model/config.json", "false"),
         ("tests/upstream_reuse/config_fixtures/helper.py", "false"),
-        ("tests/upstream_reuse/_reuse_harness.py", "false"),
+        ("scripts/ci/ppu_reuse_runner.py", "false"),
         ("tests/conftest.py", "false"),
         ("vllm_sail/platform.py", "false"),
         (".github/vllm-main-verified.commit", "false"),
@@ -3519,12 +3529,12 @@ REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
         (REUSE_LAUNCHER, "false"),
     ],
 )
-def test_validate_selects_upstream_reuse_only_for_case_data(
+def test_validate_selects_upstream_reuse_only_for_module_lists(
     extra_path, expected, github_output
 ):
     control, gh, _ = executor_setup()
     files = [
-        {"filename": "tests/upstream_reuse/REUSE_MANIFEST.toml", "status": "modified"}
+        {"filename": "tests/upstream_reuse/modules/kv_cache.json", "status": "modified"}
     ]
     if extra_path:
         files.append({"filename": extra_path, "status": "modified"})
@@ -3534,7 +3544,9 @@ def test_validate_selects_upstream_reuse_only_for_case_data(
         {**PR, "base": {**PR["base"], "ref": "main"}, "changed_files": len(files)},
     )
     gh.page("/pulls/7/files", files)
-    launcher_tree = tree_payload([tree_entry(REUSE_LAUNCHER)])
+    launcher_tree = tree_payload(
+        [tree_entry(path) for path in module().REUSE_LAUNCHERS]
+    )
     add_tree(gh, SHA, launcher_tree)
     add_tree(gh, ENV["GITHUB_SHA"], launcher_tree)
     control.validate()
@@ -3542,6 +3554,7 @@ def test_validate_selects_upstream_reuse_only_for_case_data(
         line.split("=", 1) for line in github_output.read_text().splitlines()
     )
     assert outputs["upstream_reuse_only"] == expected
+    assert set(json.loads(outputs["changed_files"])) == {f["filename"] for f in files}
     assert outputs["skip_ppu"] == outputs["run_all_tests"] == "false"
 
 
@@ -3551,6 +3564,25 @@ def test_validate_selects_upstream_reuse_only_for_case_data(
         pytest.param(
             tree_payload([tree_entry(REUSE_LAUNCHER, oid=OLD)]), id="old-launcher"
         ),
+        pytest.param(
+            tree_payload(
+                [
+                    tree_entry(p, oid=OLD if p.endswith(".commit") else BLOB)
+                    for p in module().REUSE_LAUNCHERS
+                ]
+            ),
+            id="stale-upstream-pin",
+        ),
+        pytest.param(
+            tree_payload(
+                [
+                    tree_entry(p, oid=OLD if p.endswith("ppu_ci_deps.sh") else BLOB)
+                    for p in module().REUSE_LAUNCHERS
+                ]
+            ),
+            id="different-runtime",
+        ),
+        pytest.param(tree_payload([tree_entry(REUSE_LAUNCHER)]), id="missing-runner"),
         pytest.param(tree_payload([]), id="missing-launcher"),
         pytest.param(http_error(503), id="tree-unavailable"),
     ],
@@ -3564,13 +3596,17 @@ def test_validate_keeps_regular_ppu_lanes_when_reuse_launcher_cannot_be_verified
         "/pulls/7/files",
         [
             {
-                "filename": "tests/upstream_reuse/REUSE_MANIFEST.toml",
+                "filename": "tests/upstream_reuse/modules/kv_cache.json",
                 "status": "modified",
             }
         ],
     )
     add_tree(gh, SHA, candidate_tree)
-    add_tree(gh, ENV["GITHUB_SHA"], tree_payload([tree_entry(REUSE_LAUNCHER)]))
+    add_tree(
+        gh,
+        ENV["GITHUB_SHA"],
+        tree_payload([tree_entry(p) for p in module().REUSE_LAUNCHERS]),
+    )
     control.validate()
     outputs = dict(
         line.split("=", 1) for line in github_output.read_text().splitlines()
@@ -3587,7 +3623,7 @@ def test_validate_keeps_other_ci_for_release_incomplete_or_mixed_scope(
 ):
     control, gh, _ = executor_setup()
     file = {
-        "filename": "tests/upstream_reuse/REUSE_MANIFEST.toml",
+        "filename": "tests/upstream_reuse/modules/kv_cache.json",
         "status": "modified",
     }
     if previous_filename:

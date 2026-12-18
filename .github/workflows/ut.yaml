@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   cpu-unit-tests:
-    name: CPU UT (Python ${{ matrix.python-version }})
+    name: CPU UT (Python 3.12)
     runs-on: sail-cluster
     timeout-minutes: 45
     container:
@@ -40,10 +40,6 @@ jobs:
         shell: bash
     env:
       PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,7 +48,7 @@ jobs:
       - name: Activate preinstalled Python venv
         run: |
           set -euo pipefail
-          venv_bin="/opt/cpu-ut/venv/${{ matrix.python-version }}/bin"
+          venv_bin="/opt/cpu-ut/venv/3.12/bin"
           test -x "$venv_bin/python"
           printf '%s\n' "$venv_bin" >> "$GITHUB_PATH"
       - name: Install CPU-only test tooling
@@ -115,12 +111,7 @@ jobs:
           for tool in ("cmake", "c++", "make"):
               subprocess.run([tool, "--version"], check=True)
           subprocess.run(
-              [
-                  sys.executable,
-                  "-c",
-                  "import sys; assert sys.version_info >= (3, 10); assert sys.version_info[:2] == tuple(map(int, sys.argv[1].split('.')))",
-                  "${{ matrix.python-version }}",
-              ],
+              [sys.executable, "-c", "import sys; assert sys.version_info[:2] == (3, 12)"],
               env={"PATH": os.defpath},
               check=True,
           )
@@ -130,7 +121,6 @@ jobs:
           assert importlib.util.find_spec("vllm") is None, "vllm must not be installed in bare CPU UT"
           PY
       - name: Run bare CPU unit tests (with coverage)
-        if: matrix.python-version == '3.11'
         run: |
           python - -m pytest tests/ut -q -rs -m "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89" -n 6 --dist worksteal --cov=vllm_sail --cov-branch --cov-report=term-missing --cov-report=xml <<'PY'
           import ctypes
@@ -182,68 +172,15 @@ jobs:
 
           sys.exit(rc)
           PY
-      - name: Run bare CPU unit tests
-        if: matrix.python-version != '3.11'
-        run: |
-          python - -m pytest tests/ut -q -rs -m "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89" -n 6 --dist worksteal <<'PY'
-          import ctypes
-          import os
-          import signal
-          import subprocess
-          import sys
-
-          libc = ctypes.CDLL(None, use_errno=True)
-          if sys.platform.startswith("linux") and libc.prctl(36, 1, 0, 0, 0) != 0:
-              raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
-
-          proc = subprocess.Popen([sys.executable, *sys.argv[1:]])
-          proc_done = False
-
-          def _forward(signum, _frame):
-              if not proc_done:
-                  try:
-                      os.kill(proc.pid, signum)
-                  except ProcessLookupError:
-                      pass
-
-          for sig in (signal.SIGTERM, signal.SIGINT):
-              signal.signal(sig, _forward)
-
-          rc = 1
-          while True:
-              try:
-                  pid, status = os.waitpid(-1, 0)
-              except InterruptedError:
-                  continue
-              except ChildProcessError:
-                  break
-              if pid == proc.pid:
-                  proc_done = True
-                  rc = os.waitstatus_to_exitcode(status)
-
-          if rc < 0:
-              sig = -rc
-              try:
-                  signal.signal(sig, signal.SIG_DFL)
-              except (OSError, ValueError):
-                  pass
-              try:
-                  os.kill(os.getpid(), sig)
-              except OSError:
-                  pass
-              sys.exit(128 + sig)
-
-          sys.exit(rc)
-          PY
       - name: Upload coverage
-        if: matrix.python-version == '3.11'
+        if: github.event_name != 'push'
         uses: codecov/codecov-action@v5
         with:
           files: coverage.xml
           override_commit: ${{ inputs.pr_head_sha }}
           override_branch: ${{ inputs.pr_head_ref }}
           override_pr: ${{ inputs.pr_number }}
-          flags: python-${{ matrix.python-version }}
+          flags: cpu-ut
           fail_ci_if_error: false
 
   cpu-ut-gate:

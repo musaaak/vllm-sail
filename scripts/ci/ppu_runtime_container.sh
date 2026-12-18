@@ -228,10 +228,6 @@ mount_snapshot_if_external() {
 case "${mode}" in
     upstream-reuse)
         : "${PPU_CI_UPSTREAM_DIR:?PPU_CI_UPSTREAM_DIR is required for upstream-reuse}"
-        [[ "${PPU_CI_DEVICE_COUNT}" == "1" ]] || {
-            echo "upstream-reuse requires exactly one M890 device" >&2
-            exit 2
-        }
         upstream_dir=$(realpath "${PPU_CI_UPSTREAM_DIR}")
         [[ -f "${upstream_dir}/vllm/__init__.py" ]] &&
             [[ "$(git -c safe.directory="${upstream_dir}" -C "${upstream_dir}" rev-parse HEAD)" == "${expected_vllm_commit}" ]] || {
@@ -250,6 +246,9 @@ case "${mode}" in
             echo "Reuse checkpoint root is missing" >&2
             exit 2
         }
+        if [[ -n "${REUSE_SHARD:-}" ]]; then
+            create+=(--env REUSE_SHARD="${REUSE_SHARD}" --env REUSE_PLAN=/wheels/plan.json)
+        fi
         create+=(
             --shm-size=8g
             --mount "type=bind,source=${hf_home},target=${hf_home},readonly"
@@ -265,6 +264,7 @@ case "${mode}" in
             --mount "type=bind,source=${upstream_dir},target=/upstream,readonly"
             --env VLLM_SOURCE_ROOT=/upstream
             --env REUSE_RESULTS_DIR=/artifacts/reuse
+            --env REUSE_CARDS="${PPU_CI_DEVICE_COUNT}"
             --env TESTED_SAIL_COMMIT="${PPU_CI_SOURCE_SHA}"
             --env VLLM_USE_RUST_FRONTEND=0
             --env VLLM_USE_RUST_BENCH=0

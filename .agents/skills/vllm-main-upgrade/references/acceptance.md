@@ -4,7 +4,7 @@ Every required receipt binds the same clean SAIL commit, exact upstream SHA and 
 
 ## CPU and source
 
-- Run full tests/ut on Python3.10-3.13 with only development requirements; verify no Torch or vLLM is available.
+- Run full tests/ut on Python 3.12 with only development requirements; verify no Torch or vLLM is available.
 - Run required exact-source tests. Bind XML/logs, actual clean commit pair, source root and verifier; WIP counts cannot qualify a later clean commit.
 - Check native regeneration and pinned hooks on changed files. Generate inventory and locks through maintained tools. After actual metadata adoption run the complete WIP gates before freezing, then all clean gates after committing. Keep new patch ranges, generated inventory and the official interface lock mutually consistent.
 - Review compatibility and standards independently, binding actual diff and provider/file hashes.

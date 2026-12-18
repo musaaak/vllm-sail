@@ -784,8 +784,8 @@ def test_k8s_pod_entrypoint_packs_partial_artifacts_on_failure(tmp_path):
         ("pin-ut", {"PPU_CI_DEVICE_COUNT": "0"}, "PPU_CI_DEVICE_COUNT must be between"),
         (
             "upstream-reuse",
-            {"PPU_CI_DEVICE_COUNT": "2"},
-            "upstream-reuse requires exactly one M890 device",
+            {"PPU_CI_DEVICE_COUNT": "9"},
+            "PPU_CI_DEVICE_COUNT must be between",
         ),
         (
             "pin-ut",
@@ -961,6 +961,7 @@ def _install_fake_torch(
         # devices at 0..K-1 even when NVIDIA_VISIBLE_DEVICES carries host indices.
         ("pin-ut", "1", 1, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
         ("upstream-reuse", "1", 1, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
+        ("upstream-reuse", "2", 2, {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "0,1"),
         ("recipe-sanity", "1", 1, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
         ("model-test", "1", 1, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
         ("recipe-sanity", "2", 2, {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "0,1"),

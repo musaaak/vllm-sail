@@ -39,12 +39,16 @@ ALLOW_RE = re.compile(
 REQUIRED = {"results/summary.json", "provenance.json"}
 if TIER in {"model_sanity", "light_perf"}:
     REQUIRED.add("runtime-fingerprint.json")
+if TIER == "light_perf" and os.environ.get("PPU_LIGHT_PERF_CAPTURE_BASELINE") == "true":
+    REQUIRED.update({"results/measurement.json", "results/forward.json"})
 EXTRA = {
     "model_sanity": {"results/gsm8k.pending-review.json"},
     "light_perf": {
         "image-stack.json",
         "results/commands.json",
         "results/measurement.json",
+        "results/forward.json",
+        "results/forward.log",
         "results/prefill.json",
         "results/prefill.log",
     },

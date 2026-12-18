@@ -30,6 +30,10 @@ on:
         description: Validated matrix for the requested PR Nightly cases
         type: string
         default: ""
+      light_perf_matrix:
+        description: Light Perf jobs resolved by the Nightly selector at the target SHA
+        type: string
+        default: ""
       runtime_version:
         description: Nightly runtime version selected by the workflow ref
         type: string
@@ -55,6 +59,10 @@ on:
         default: zhenwu_m890
       light_perf:
         description: Run the lightweight performance regression tier
+        type: boolean
+        default: false
+      capture_baseline:
+        description: Isolate long Light Perf cases and retain measurements for review
         type: boolean
         default: false
 
@@ -102,7 +110,7 @@ jobs:
         run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Install Recipe selector dependency
-        if: inputs.selected_matrix == ''
+        if: inputs.selected_matrix == '' && inputs.light_perf_matrix == ''
         run: |
           set -euo pipefail
           if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
@@ -139,19 +147,31 @@ jobs:
           MODELS: ${{ inputs.models }}
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
           PR_MODE: ${{ inputs.pr_mode }}
+          CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
+          SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
+          WHEEL_SHA: ${{ inputs.wheel_source_sha }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
           SELECTED_MATRIX: ${{ inputs.selected_matrix }}
+          LIGHT_PERF_MATRIX: ${{ inputs.light_perf_matrix }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
         run: |
           case "${HARDWARE:-zhenwu_m890}" in zhenwu_m890|zhenwu_810e) ;; *) exit 2 ;; esac
           test "$PR_MODE" != true
+          if [[ "${CAPTURE_BASELINE:-false}" == true ]]; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$TIER" = light_perf
+            test "$SOURCE_SHA" = "$GITHUB_SHA"
+            test "$WHEEL_SHA" = "$GITHUB_SHA"
+          fi
           if [[ "$TIER" == light_perf ]]; then
             test "${HARDWARE:-zhenwu_m890}" = zhenwu_m890
             test "${SKIP_WHEEL_BUILD:-false}" = false
             test -n "$MODELS"
             test -z "$SELECTED_MATRIX"
+          else
+            test -z "${LIGHT_PERF_MATRIX:-}"
           fi
           if [[ -n "${IMAGE_TAG:-}" ]]; then
             if [[ "$IMAGE_TAG" == *".."* || ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
@@ -169,7 +189,44 @@ jobs:
           else
             test "$BUILD_RUN_ID" = "$GITHUB_RUN_ID"
           fi
-          if [[ -n "${SELECTED_MATRIX:-}" ]]; then
+          if [[ -n "${LIGHT_PERF_MATRIX:-}" ]]; then
+            # Reuse the parent selection without installing PyYAML a second
+            # time. Keep PR Nightly's selected_matrix and probe path separate.
+            test -n "$SOURCE_SHA"
+            test "$WHEEL_SHA" = "$SOURCE_SHA"
+            python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import os
+          import re
+
+          entries = json.loads(os.environ["LIGHT_PERF_MATRIX"])["include"]
+          expected = os.environ["MODELS"].split(",")
+          capture = os.environ.get("CAPTURE_BASELINE") == "true"
+          if not isinstance(entries, list) or not entries or (capture and len(expected) != 1):
+              raise SystemExit("Expected a nonempty Light Perf job matrix")
+          keys = set()
+          policies = {}
+          for entry in entries:
+              key = entry["key"]
+              policy = re.fullmatch(r"tests/ppu/policy/models/([a-z0-9][a-z0-9.-]*)\.yaml", entry["policy_path"])
+              if (
+                  not policy or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", key)
+                  or not (key == policy[1] or key.startswith(policy[1] + "-"))
+                  or key in keys
+                  # Older target refs omitted hardware for M890 jobs.
+                  or entry.get("hardware", "zhenwu_m890") != "zhenwu_m890"
+                  or type(entry["ppu_count"]) is not int or not 1 <= entry["ppu_count"] <= 8
+                  or (not capture and "capture_cases" in entry)
+                  or (capture and not (entry.get("capture_cases") or entry.get("presets")))
+              ):
+                  raise SystemExit("Invalid Light Perf matrix entry")
+              keys.add(key)
+              policies[policy[1]] = None
+          if list(policies) != expected:
+              raise SystemExit("Light Perf matrix does not match the selected policies")
+          print("recipe_matrix=" + json.dumps({"include": entries}, separators=(",", ":")))
+          PY
+          elif [[ -n "${SELECTED_MATRIX:-}" ]]; then
             python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
           import json
           import os
@@ -194,6 +251,9 @@ jobs:
           PY
           else
             args=()
+            if [[ "${CAPTURE_BASELINE:-false}" == true ]]; then
+              args+=(--capture-baseline)
+            fi
             if [[ "${HARDWARE:-zhenwu_m890}" != zhenwu_m890 ]]; then
               args+=(--hardware "$HARDWARE")
             fi
@@ -309,6 +369,7 @@ jobs:
 
       - name: Provision trusted runner tools
         id: tools
+        if: ${{ !inputs.light_perf }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -425,6 +486,9 @@ jobs:
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
           VARIANT: ${{ matrix.model.variant || '' }}
           PRESET: ${{ matrix.model.preset || '' }}
+          PPU_LIGHT_PERF_PRESETS: ${{ matrix.model.presets || '' }}
+          PPU_LIGHT_PERF_CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
+          PPU_LIGHT_PERF_CAPTURE_CASES: ${{ matrix.model.capture_cases || '' }}
           PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
           PPU_CI_SKIP_WHEEL_INSTALL: ${{ inputs.skip_wheel_build }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ steps.runtime-image.outputs.digest }}
@@ -449,7 +513,7 @@ jobs:
 
       - name: Collect and validate K8s pod artifacts
         id: collect
-        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && (inputs.light_perf || steps.tools.outcome == 'success')
         env:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
           JOB_NAME: ${{ steps.recipe.outputs.job_name }}
@@ -458,13 +522,14 @@ jobs:
           WORKER_OUTCOME: ${{ steps.recipe.outcome }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
+          PPU_LIGHT_PERF_CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
           ARTIFACT_MODE: recipe-sanity
         run: |
           python3 -I "$TRUSTED_DIR/scripts/ci/ppu_k8s_recipe_collect.py"
 
       - name: Retain private recipe results on the runner
         id: retain
-        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && (steps.recipe.outcome != 'skipped' || steps.collect.outcome == 'failure')
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && (inputs.light_perf || steps.tools.outcome == 'success') && (steps.recipe.outcome != 'skipped' || steps.collect.outcome == 'failure')
         env:
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
@@ -725,10 +790,13 @@ jobs:
 
       - name: Publish public light perf summary
         id: publish-light-perf
-        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && inputs.light_perf
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && inputs.light_perf
         env:
           RECIPE_OUTCOME: ${{ steps.collect.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
-          RETENTION_OUTCOME: ${{ steps.retain.outcome }}
+          RETENTION_OUTCOME: ${{ inputs.capture_baseline && steps.retain.outputs.retention != 'retained' && 'failure' || steps.retain.outcome }}
+          PPU_LIGHT_PERF_CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
+          PPU_LIGHT_PERF_CAPTURE_CASES: ${{ matrix.model.capture_cases || '' }}
+          PPU_LIGHT_PERF_PRESET_CASES: ${{ matrix.model.preset_cases || '' }}
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
@@ -750,7 +818,7 @@ jobs:
         run: exit 1
 
       - name: Enforce light perf verdict
-        if: always() && steps.publish-light-perf.outcome == 'success' && steps.publish-light-perf.outputs.status != 'pass'
+        if: always() && steps.publish-light-perf.outcome == 'success' && steps.publish-light-perf.outputs.status != (inputs.capture_baseline && 'captured' || 'pass')
         run: exit 1
 
       - name: Clean up isolated checkout directories

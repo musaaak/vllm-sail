@@ -66,7 +66,7 @@ TOL: dict[str, tuple[float, float]] = {
 # ``("bf16", "cap80")`` covers the ACEXT fused MoE on ZW-810E.  Its expert
 # GEMMs accumulate the ``K`` reduction in bf16 rather than fp32, which leaves a
 # reproducible noise floor on top of the ordinary bf16 rounding band.  Measured
-# on swu113 over the six ``MOE_CASES`` of ``test_acext_moe_numeric.py`` the
+# on a Zhenwu 810E development box over the six ``MOE_CASES`` of ``test_acext_moe_numeric.py`` the
 # worst deviation was 3.268x the shared ``TOL["bf16"]`` band, so 3.5 keeps ~7%
 # head-room over that measurement while still rejecting a structural error (a
 # wrong expert, a wrong reduction axis or a dropped routing weight moves the
@@ -119,26 +119,6 @@ def assert_close(
     )
 
 
-def assert_ulp(actual: torch.Tensor, expected: torch.Tensor, max_ulp: int = 1) -> None:
-    """Allow only rounding-boundary differences, including values near zero.
-
-    Mirrors ``_assert_ulp`` in ``tests/e2e/test_deepseek_v4_native.py`` so the
-    fp8/mxfp4 cases can be checked in storage units instead of relying on a
-    relative band that is meaningless for subnormals.
-    """
-    if actual.dtype != expected.dtype:
-        raise AssertionError(f"dtype mismatch: {actual.dtype} vs {expected.dtype}")
-    storage = torch.int8 if actual.element_size() == 1 else torch.int16
-    sign = 1 << (actual.element_size() * 8 - 1)
-    a = actual.detach().cpu().contiguous().view(storage).to(torch.int32)
-    b = expected.detach().cpu().contiguous().view(storage).to(torch.int32)
-    a = torch.where(a < 0, -sign - a, a)
-    b = torch.where(b < 0, -sign - b, b)
-    distance = int((a - b).abs().max().item())
-    if distance > max_ulp:
-        raise AssertionError(f"maximum storage ULP distance: {distance} > {max_ulp}")
-
-
 # ---------------------------------------------------------------------------
 # Quantisation helpers (pure PyTorch)
 # ---------------------------------------------------------------------------
@@ -168,30 +148,6 @@ def quant_per_token_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     amax = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-4)
     scale = amax / FP8_E4M3_MAX
     return (xf / scale).to(dtype), scale
-
-
-def quant_block_fp8(
-    x: torch.Tensor, block: int = 128
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Block-wise fp8; returns ``(q[M, K], scale[M // block, K // block])``."""
-    dtype = torch.float8_e4m3fn
-    xf = x.detach().to(torch.float32)
-    m, k = xf.shape
-    if m % block or k % block:
-        raise ValueError(f"block fp8 needs dims divisible by {block}, got {(m, k)}")
-    view = xf.view(m // block, block, k // block, block)
-    amax = view.abs().amax(dim=(1, 3), keepdim=True).clamp(min=1e-4)
-    scale = amax / FP8_E4M3_MAX
-    q = (view / scale).to(dtype).view(m, k)
-    return q, scale.view(m // block, k // block)
-
-
-def quant_per_tensor_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Symmetric per-tensor int8; returns ``(q, dequant_scale[1])``."""
-    xf = x.detach().to(torch.float32)
-    scale = (xf.abs().amax().clamp(min=1e-4) / INT8_MAX).reshape(1)
-    q = torch.round(xf / scale).clamp(-INT8_MAX - 1, INT8_MAX).to(torch.int8)
-    return q, scale
 
 
 def quant_per_token_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

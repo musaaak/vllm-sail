@@ -17,9 +17,7 @@ User-facing overview: [README.md](README.md). Contribution workflow:
   corresponding `VLLM_PPU_*` aliases, with SAIL taking precedence. Build variables
   accept only the `VLLM_SAIL_*` names.
 - Declare runtime variables in `vllm_sail/envs.py` and keep their access lazy.
-  Regenerate `docs/user_guide/environment_variables.md` with
-  `python tools/render_env_docs.py` (and verify with `--check`) when changing
-  runtime variables.
+  Preview runtime variable changes with `python tools/render_env_docs.py`.
 
 ## Verification
 
@@ -30,8 +28,8 @@ From the repository root:
 .venv-test/bin/pre-commit run --files path/to/changed_file.py
 ```
 
-CI uses `python -m pytest tests/ut -q` with only `requirements/dev.txt` installed,
-across Python 3.10–3.13. This merge gate must pass without torch, vLLM or a device.
+CPU CI runs on Python 3.12 with only `requirements/dev.txt` installed.
+This merge gate must pass without torch, vLLM or a device.
 Never add imports or test dependencies that break that contract.
 
 `tests/e2e` and `@pytest.mark.ppu` require device verification. Skips are not
@@ -76,12 +74,13 @@ Patch maintenance needs a real vLLM environment:
 ```bash
 python tools/patch_manifest.py
 python tools/patch_manifest.py --output /tmp/patch-report.md
-python tools/check_patch_drift.py
+python tools/check_patch_drift.py --vllm-src /path/to/vllm --candidate-commit <full-vllm-sha>
 ```
 
 The report defaults to stdout and reflects actual installation in that process
-and environment. Update the drift baseline only after reviewing changed upstream
-code.
+and environment. Fetch SAIL main before checking drift so the reference pin
+comes from the current main branch. Install the exact candidate vLLM build
+before running the comparison.
 
 Upstream kernel generation needs sailify and the manifest-pinned source:
 

@@ -101,8 +101,19 @@ def light_perf_evidence(root, model, run_id, attempt):
         root / f"ppu-recipe-light_perf-{model}-{run_id}-{attempt}" / "summary.json"
     )
     status = report["status"]
-    if status == "pass" and not report["cases"]:
-        raise ValueError("Missing lightweight performance regression evidence")
+    if status == "pass":
+        presets = report.get("presets", {model: report})
+        if (
+            not isinstance(presets, dict)
+            or not presets
+            or any(
+                not isinstance(row, dict)
+                or row.get("status") != "pass"
+                or not row.get("cases")
+                for row in presets.values()
+            )
+        ):
+            raise ValueError("Missing lightweight performance regression evidence")
     reason = report.get("failure_reason")
     phase = (
         "lightweight performance regression"
@@ -110,6 +121,50 @@ def light_perf_evidence(root, model, run_id, attempt):
         else runtime_failure_phase(reason)
     )
     return status, phase, None, None
+
+
+REUSE_JOB = "Upstream reuse / Check every upstream reuse shard"
+
+
+def reuse_results(root, run_id, job, outcome):
+    # Publish only validated module names and durations. The workflow summary
+    # carries the detailed file list and the resource breakdown.
+    missing = [failure("upstream-reuse", "missing evidence")]
+    if not job:
+        return missing
+    try:
+        summary = json_file(
+            root / f"reuse-summary-{run_id}-{job.attempt}" / "reuse-summary.json"
+        )
+        modules = summary["modules"]
+        if not isinstance(modules, dict) or not modules:
+            return missing
+        rows = []
+        for name, module in modules.items():
+            label = "reuse-" + name
+            if not MODEL.fullmatch(label) or not isinstance(module, dict):
+                return missing
+            if not isinstance(module["failed_files"], list) or module["files"] < 1:
+                return missing
+            passed = not module["failed_files"] and module["passed"] >= module["files"]
+            rows.append(
+                {
+                    "model": label,
+                    "status": "pass" if passed else "fail",
+                    "phase": "upstream reuse",
+                    "job_id": job.job_id,
+                    "job_elapsed_s": int(module["seconds"]),
+                }
+            )
+        if (
+            job.conclusion != "success"
+            or outcome != "success"
+            or summary["errors"] != []
+        ) and all(row["status"] == "pass" for row in rows):
+            rows.append(failure("upstream-reuse", "upstream reuse"))
+        return rows
+    except (OSError, KeyError, TypeError, OverflowError, ValueError, RecursionError):
+        return missing
 
 
 def collect(root):
@@ -138,6 +193,9 @@ def collect(root):
     }
     selected_keys = recipe + recipe_810e + [f"{key}-light-perf" for key in light_perf]
     expected_jobs = recipe_jobs.keys() | light_perf_jobs.keys()
+    reuse = os.environ.get("NOTIFY_REUSE_RESULT")
+    if reuse:
+        expected_jobs.add(REUSE_JOB)
     jobs, elapsed = run_jobs(expected_jobs)
     build = os.environ["NOTIFY_BUILD_RESULT"]
     skip_build = os.environ.get("NOTIFY_SKIP_BUILD") == "true"
@@ -171,4 +229,6 @@ def collect(root):
             os.environ["NOTIFY_RECIPE_RESULT"] == "failure"
         ):
             results.append(failure("model-matrix", "matrix"))
+    if reuse:
+        results.extend(reuse_results(root, run_id, jobs.get(REUSE_JOB), reuse))
     return {"elapsed_s": elapsed, "results": results}

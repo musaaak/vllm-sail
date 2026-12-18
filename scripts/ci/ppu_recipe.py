@@ -33,7 +33,7 @@ _LEGACY_RECIPES_REL = Path("tests") / "ppu" / "recipes"
 _POLICY_REL = Path("tests") / "ppu" / "policy"
 DEFAULT_RECIPES_ROOT = REPO_ROOT / _RECIPES_REL
 DEFAULT_POLICY_ROOT = REPO_ROOT / _POLICY_REL
-DEFAULT_MATRIX_DOC = REPO_ROOT / "tests" / "ppu" / "README.md"
+DEFAULT_MATRIX_DOC = REPO_ROOT / "tests" / "ppu" / "recipe-matrix.generated.md"
 DEFAULT_AUTHORING_DOC = REPO_ROOT / "tests" / "ppu" / "AUTHORING.md"
 
 SERVING_SCHEMA = "ppu-serving/v1"
@@ -187,6 +187,18 @@ FORBIDDEN_RECIPE_FLAGS = frozenset(
         "--tokenizer-path",
     }
 )
+LIGHT_PERF_PRESETS = frozenset(
+    f"{parallelism}_{scenario}"
+    for parallelism in ("TP", "DEP")
+    for scenario in (
+        "prefill_only",
+        "decode_only",
+        "mixed",
+        "cached",
+        "chunked",
+        "verify",
+    )
+)
 ALLOWED_PRESET_SLOTS = frozenset(
     {
         "decode",
@@ -200,6 +212,7 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "prefill_light_perf",
         "prefill_long",
         "tp8",
+        *LIGHT_PERF_PRESETS,
     }
 )
 LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long"})
@@ -214,6 +227,7 @@ _FORWARD_BENCH_FLAGS = frozenset(
         "--kv-len-jitter",
         "--routing",
         "--exclude-sampler",
+        "--exclude-drafter",
         "--iters",
         "--samples",
         "--output-json",
@@ -1726,14 +1740,6 @@ def _known_visible_device_tokens(
     return [tok.strip() for tok in cvd_raw.split(",") if tok.strip()], False
 
 
-def _known_visible_device_count(
-    effective_env: Mapping[str, str],
-    _topo_devices_per_node: int | None = None,
-) -> int | None:
-    tokens, _disabled = _known_visible_device_tokens(effective_env)
-    return len(tokens) if tokens is not None else None
-
-
 def _validate_topology_flag_and_placeholder_wiring(
     flags: Sequence[str],
     server_env: Mapping[str, Any],
@@ -2605,31 +2611,6 @@ def _eval_single_node_parallel_dp_and_frontend(
     )
 
 
-def _compute_single_node_parallel_dp_and_frontend(
-    entries: list[tuple[str, str | None, bool]],
-    server_env: Mapping[str, Any],
-    *,
-    topo_nodes: int,
-    node_idx: int,
-    context: str,
-    base_env: Mapping[str, str] | None = None,
-    http_port: int = 9985,
-    topo_devices_per_node: int | None = None,
-) -> tuple[int, int, int, int | None, int, bool, str, int]:
-    """Evaluate per-node parallelism, LB mode, and ServeSubcommand frontend contract."""
-    res, _ = _eval_single_node_parallel_dp_and_frontend(
-        entries,
-        server_env,
-        topo_nodes=topo_nodes,
-        node_idx=node_idx,
-        context=context,
-        base_env=base_env,
-        http_port=http_port,
-        topo_devices_per_node=topo_devices_per_node,
-    )
-    return res
-
-
 def _compute_parallel_dp_and_frontend(
     entries: list[tuple[str, str | None, bool]],
     server_env: Mapping[str, Any],
@@ -2708,25 +2689,6 @@ def _compute_parallel_dp_and_frontend(
                 f"{covered_ranks}, expected an exact partition of 0..{dp_val_0 - 1}"
             )
     return first_result
-
-
-def _compute_parallel_and_dp_local(
-    entries: list[tuple[str, str | None, bool]],
-    server_env: Mapping[str, Any],
-    *,
-    topo_nodes: int,
-    context: str,
-    base_env: Mapping[str, str] | None = None,
-) -> tuple[int, int, int, int | None, int, bool]:
-    """Return ``(ppu_count, dp_size, dp_size_local, dpl_explicit, world_within_dp, ext_lb)`` matching pinned vLLM."""
-    res = _compute_parallel_dp_and_frontend(
-        entries,
-        server_env,
-        topo_nodes=topo_nodes,
-        context=context,
-        base_env=base_env,
-    )
-    return res[:6]
 
 
 def _canonical_kv_connector_dict_spec(
@@ -3722,8 +3684,18 @@ def _resolve_recipe_from_doc(
                 if eff_preset is None and st.get("preset"):
                     eff_preset = st["preset"]
                     break
-        elif tier == "light_perf" and eff_preset is None:
-            eff_preset = tier_cfg.get("preset")
+        elif tier == "light_perf":
+            selected = tier_cfg.get("presets", [tier_cfg.get("preset")])
+            if eff_preset is None:
+                if len(selected) != 1:
+                    raise ValidationError(
+                        f"{policy_label}: specify --preset for a multi-preset light_perf policy"
+                    )
+                eff_preset = selected[0]
+            elif eff_preset not in selected:
+                raise ValidationError(
+                    f"{policy_label}: light_perf policy does not select {eff_preset!r}"
+                )
 
     variants_blk = recipe.get("variants", {})
     if eff_variant not in variants_blk:
@@ -3983,7 +3955,41 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
-    if (tier == "light_perf" or forward_command is not None) and (
+    if eff_preset in LIGHT_PERF_PRESETS:
+        ep = _effective_bool_flag(
+            ordered,
+            "--enable-expert-parallel",
+            ("--no-enable-expert-parallel", "--disable-expert-parallel"),
+            context=resolved_ctx,
+        )
+        if eff_topology["kind"] != "single_node":
+            raise ValidationError(f"{resolved_ctx}: light_perf requires a single node")
+        if (_flag_value(ordered, "--decode-context-parallel-size") or "1") != "1":
+            raise ValidationError(
+                f"{resolved_ctx}: light_perf does not support decode context parallelism"
+            )
+        if eff_preset.startswith("DEP_"):
+            if (
+                dp_val <= 1
+                or dp_local_val != dp_val
+                or ppu_count != dp_val
+                or not ep
+                or _flag_value(ordered, "--all2all-backend") != "deepep_low_latency"
+            ):
+                raise ValidationError(
+                    f"{resolved_ctx}: DEP requires DP+EP with deepep_low_latency "
+                    "and one device per DP rank"
+                )
+        elif (
+            ep
+            or dp_val != 1
+            or ppu_count < 2
+            or int(_flag_value(ordered, "--tensor-parallel-size") or "1") != ppu_count
+        ):
+            raise ValidationError(
+                f"{resolved_ctx}: TP requires tensor parallelism only"
+            )
+    elif (tier == "light_perf" or forward_command is not None) and (
         dp_val != 1
         or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
         or (forward_command is not None and eff_topology["kind"] != "single_node")
@@ -3997,6 +4003,10 @@ def _resolve_recipe_from_doc(
                 raise ValidationError(
                     f"{resolved_ctx}: light_perf requires a positive {flag}"
                 )
+        if eff_preset in LIGHT_PERF_PRESETS:
+            _validate_light_perf_shapes(
+                eff_preset, forward_command, ordered, context=resolved_ctx
+            )
 
     runtime_env: dict[str, str] = {}
     if needs_dev_mode:
@@ -4487,7 +4497,9 @@ def _validate_preset_settings(
     context: str,
 ) -> None:
     if "command" in settings:
-        _validate_forward_command(settings["command"], context=f"{context}.command")
+        _validate_forward_command(
+            settings["command"], context=f"{context}.command", preset=preset
+        )
     if "topology" in settings:
         pd_roles = {"pd_prefill": "prefill", "pd_decode": "decode"}
         topo = _validate_topology_block(
@@ -4541,17 +4553,23 @@ def _validate_preset_settings(
     )
 
 
-def _validate_forward_command(raw: Any, *, context: str) -> None:
+def _validate_forward_command(
+    raw: Any, *, context: str, preset: str = "prefill_light_perf"
+) -> None:
     command = _check_str_list(raw, context=context)
     if command[:3] != _FORWARD_BENCH_PREFIX:
         raise ValidationError(f"{context} must start with 'vllm bench forward'")
     case_names: set[str] = set()
     entries = _parse_flag_entries(command[3:])
     # The retention job collects this file relative to the benchmark working directory.
-    if _flag_value(entries, "--output-json") != "prefill.json":
-        raise ValidationError(f"{context}: expected --output-json prefill.json")
+    scenario = preset in LIGHT_PERF_PRESETS
+    filename = "forward.json" if scenario else "prefill.json"
+    if [value for flag, value, _ in entries if flag == "--output-json"] != [filename]:
+        raise ValidationError(f"{context}: expected --output-json {filename}")
     for flag, value, _ in entries:
-        if flag not in _FORWARD_BENCH_FLAGS:
+        if flag not in _FORWARD_BENCH_FLAGS or (
+            flag == "--exclude-drafter" and not scenario
+        ):
             raise ValidationError(
                 f"{context}: unexpected forward benchmark flag {flag!r}"
             )
@@ -4582,10 +4600,18 @@ def _validate_forward_command(raw: Any, *, context: str) -> None:
                 valid = False
             if not valid:
                 raise ValidationError(f"{context}: --kv-len-jitter must be in [0, 1)")
-        elif flag == "--exclude-sampler" and value is not None:
-            raise ValidationError(f"{context}: --exclude-sampler takes no value")
+        elif flag in {"--exclude-sampler", "--exclude-drafter"} and value is not None:
+            raise ValidationError(f"{context}: {flag} takes no value")
     if not case_names:
         raise ValidationError(f"{context}: at least one --case is required")
+    if scenario:
+        flags = {flag for flag, _, _ in entries}
+        if float(_flag_value(entries, "--kv-len-jitter") or "nan") != 0:
+            raise ValidationError(f"{context}: expected --kv-len-jitter 0")
+        if "--exclude-sampler" not in flags:
+            raise ValidationError(f"{context}: expected --exclude-sampler")
+        if preset.endswith("_verify") and "--exclude-drafter" not in flags:
+            raise ValidationError(f"{context}: verify requires --exclude-drafter")
     routing_modes = [value for flag, value, _ in entries if flag == "--routing"]
     if not routing_modes or any(
         mode not in {"real", "balanced", "zipf"} for mode in routing_modes
@@ -4593,6 +4619,103 @@ def _validate_forward_command(raw: Any, *, context: str) -> None:
         raise ValidationError(
             f"{context}: --routing must explicitly select real, balanced, or zipf"
         )
+
+
+def _forward_cases(argv: list[str]) -> Iterator[str]:
+    return (
+        value
+        for flag, value, _ in _parse_flag_entries(argv[3:])
+        if flag == "--case" and value is not None
+    )
+
+
+def light_perf_cases(resolved: Mapping[str, Any]) -> dict[str, str]:
+    """Return the resolved --case arguments in command order, keyed by name."""
+    return {case.partition("=")[0]: case for case in _forward_cases(resolved["argv"])}
+
+
+def _light_perf_requests(case: str) -> Iterator[tuple[int, int, int, bool, int]]:
+    """Parse [N*]Q[@K][c][:D] without importing vLLM or expanding N copies."""
+    for item in case.partition("=")[2].split(","):
+        match = re.fullmatch(
+            r"(?:(\d+)\*)?(\d+)(?:@(\d+))?(c)?(?::(\d+))?", item.strip()
+        )
+        if match is None:
+            raise ValidationError(f"Invalid forward request {item!r} in {case!r}")
+        n, q, k, chunk, d = match.groups()
+        count, query, kv, drafts = int(n or 1), int(q), int(k or q), int(d or 0)
+        if (
+            count < 1
+            or query < 1
+            or kv < query
+            or (drafts and (query != drafts + 1 or kv == query))
+            or (chunk and (kv == query or query == 1 or drafts))
+        ):
+            raise ValidationError(f"Invalid forward request {item!r} in {case!r}")
+        yield count, query, kv, bool(chunk), drafts
+
+
+def light_perf_max_prefix(case: str) -> int:
+    """Largest per-request prefix in a NAME=SHAPE case."""
+    return max(kv - query for _, query, kv, _, _ in _light_perf_requests(case))
+
+
+def _validate_light_perf_shapes(
+    preset: str,
+    command: list[str],
+    engine: list[tuple[str, str | None, bool]],
+    *,
+    context: str,
+) -> None:
+    scenario = preset.split("_", 1)[1]
+    flags = {flag: value for flag, value, _ in engine}
+    if flags.keys() & {"--case", "--shapes", "--output-json", "--profile-dir"}:
+        raise ValidationError(f"{context}: supply forward cases and output in command")
+    max_len = int(flags["--max-model-len"])
+    max_tokens = int(flags["--max-num-batched-tokens"])
+    max_seqs = int(flags["--max-num-seqs"])
+    if max_tokens < max_seqs:
+        raise ValidationError(f"{context}: --max-num-batched-tokens < --max-num-seqs")
+    spec = flags.get("--speculative-config")
+    draft_limit = 0
+    if scenario == "verify":
+        draft_limit = json.loads(spec or "{}").get("num_speculative_tokens")
+        if type(draft_limit) is not int or draft_limit < 1:
+            raise ValidationError(
+                f"{context}: verify requires --speculative-config with "
+                "positive num_speculative_tokens"
+            )
+    elif spec is not None:
+        raise ValidationError(f"{context}: only verify accepts --speculative-config")
+
+    expected = {"prefill_only", "decode_only"} if scenario == "mixed" else {scenario}
+    for case in _forward_cases(command):
+        kinds = set()
+        seqs = tokens = 0
+        for count, query, kv, chunked, drafts in _light_perf_requests(case):
+            if kv > max_len:
+                raise ValidationError(f"{context}: {case} exceeds --max-model-len")
+            if drafts:
+                if drafts > draft_limit:
+                    raise ValidationError(
+                        f"{context}: {case} exceeds draft token limit"
+                    )
+                kinds.add("verify")
+            elif query == kv:
+                kinds.add("prefill_only")
+            elif query == 1:
+                kinds.add("decode_only")
+            else:
+                kinds.add("chunked" if chunked else "cached")
+            seqs += count
+            # Model-dependent SWA replay can add tokens at runtime.
+            tokens += count * query
+        if kinds != expected:
+            raise ValidationError(f"{context}: {case} does not match {scenario}")
+        if seqs > max_seqs:
+            raise ValidationError(f"{context}: {case} exceeds --max-num-seqs")
+        if tokens > max_tokens:
+            raise ValidationError(f"{context}: {case} exceeds --max-num-batched-tokens")
 
 
 def _validate_draft_asset(
@@ -5030,7 +5153,11 @@ def validate_serving_recipe_structure(
         if pname not in ALLOWED_PRESET_SLOTS:
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
         preset_context = f"{context}.presets.{pname}"
-        command_fields = {"command"} if pname == "prefill_light_perf" else set()
+        command_fields = (
+            {"command"}
+            if pname == "prefill_light_perf" or pname in LIGHT_PERF_PRESETS
+            else set()
+        )
         _check_keys(
             pcfg,
             allowed=_PRESET_SETTINGS
@@ -5411,30 +5538,67 @@ def validate_policy_structure(
             light_perf_context = f"{context}.tiers.light_perf"
             light_perf = _check_keys(
                 tiers["light_perf"],
-                allowed={"groups", "preset"},
+                allowed={"groups", "preset", "presets", "group_by_topology"},
                 context=light_perf_context,
             )
-            if recipe_path is None:
+            if recipe_path is None or rec_doc is None:
                 raise ValidationError(f"{light_perf_context} requires a recipe")
-            if set(light_perf) not in ({"groups"}, {"preset"}):
+            if len(light_perf.keys() - {"group_by_topology"}) != 1:
                 raise ValidationError(
-                    f"{light_perf_context} requires exactly one of groups or preset"
+                    f"{light_perf_context} requires exactly one of groups or preset or presets"
+                )
+            if "group_by_topology" in light_perf and (
+                type(light_perf["group_by_topology"]) is not bool
+                or "presets" not in light_perf
+            ):
+                raise ValidationError(
+                    f"{light_perf_context}.group_by_topology must be a boolean "
+                    "and requires a presets list"
                 )
             if "groups" in light_perf:
                 _validate_light_perf_groups(
                     light_perf["groups"], context=light_perf_context
                 )
+            elif "presets" in light_perf:
+                names = _check_str_list(
+                    light_perf["presets"], context=f"{light_perf_context}.presets"
+                )
+                if not names or not all(names) or len(names) != len(set(names)):
+                    raise ValidationError(
+                        f"{light_perf_context}.presets requires non-empty unique preset names"
+                    )
+                if (
+                    "group_by_topology" in light_perf
+                    and not LIGHT_PERF_PRESETS.issuperset(names)
+                ):
+                    raise ValidationError(
+                        f"{light_perf_context}.group_by_topology only supports TP and DEP scenario presets"
+                    )
             elif not isinstance(light_perf["preset"], str) or not light_perf["preset"]:
                 raise ValidationError(
                     f"{light_perf_context}.preset must be a preset name"
                 )
-            resolve_recipe(
-                recipe_path,
-                tier="light_perf",
-                variant=policy_variant,
-                hardware=policy["hardware"],
-                preset=light_perf.get("preset"),
+            validate_serving_recipe_structure(
+                rec_doc, context=str(recipe_path), validate_expansions=False
             )
+            devices_by_topology = {}
+            for preset in light_perf.get("presets", [light_perf.get("preset")]):
+                resolved = _resolve_recipe_from_doc(
+                    rec_doc,
+                    recipe_label=str(recipe_path),
+                    tier="light_perf",
+                    variant=policy_variant,
+                    hardware=policy["hardware"],
+                    preset=preset,
+                )
+                if light_perf.get("group_by_topology"):
+                    topology = preset.partition("_")[0]
+                    devices = resolved["ppu_count"]
+                    if devices_by_topology.setdefault(topology, devices) != devices:
+                        raise ValidationError(
+                            f"{light_perf_context}: grouped {topology} presets "
+                            "must use the same device count"
+                        )
         if "fast_sanity" in tiers:
             fs = _check_keys(
                 tiers["fast_sanity"],
@@ -6397,7 +6561,9 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
 
     perf_rows = [
         [
-            _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
+            _md_link(
+                Path(entry["policy_path"]).stem, entry["policy_path"], base_dir=doc_dir
+            ),
             _md_link(resolved["preset"], entry["recipe_path"], base_dir=doc_dir),
             _format_topology_summary(resolved),
             _md_code(shlex.join(resolved["argv"])),
@@ -6450,7 +6616,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 )
 
     lines = [
-        "<!-- Generated by `python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md`. Do not edit manually. -->",
+        "<!-- Generated by `python3 scripts/ci/ppu_recipe.py render-matrix`. Do not edit manually. -->",
         "",
         "# PPU Recipe CI Matrix",
         "",
@@ -6484,11 +6650,11 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "- **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).",
         "- **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.",
-        "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `decode`, `decode_ep`, `dp_ep_low_latency`, or `pd_prefill`/`pd_decode`) are not applied unless explicitly selected by a policy or `--preset`.",
+        "- **Preset selection** follows the recipe baseline unless a policy or `--preset` selects a named preset. By default, Nightly runs one job per entry in `tiers.light_perf.presets`. With `tiers.light_perf.group_by_topology: true`, TP and DEP each run in a separate job with presets in policy order. To resolve one command, pass `--preset` with one of the listed names.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.",
         "- **Regenerate / verify**:",
         "  ```bash",
-        "  python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md",
+        "  python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/recipe-matrix.generated.md",
         "  python3 scripts/ci/ppu_recipe.py render-matrix --check",
         "  ```",
         "",
@@ -6715,37 +6881,38 @@ def _collect_resolved_diff_entries(
                             "light_perf",
                         }:
                             continue
-                        # Older Light Perf policies constructed argv outside the resolver.
-                        if (
-                            tier_name == "light_perf"
-                            and "preset" not in tiers_blk[tier_name]
-                        ):
+                        tier_cfg = tiers_blk[tier_name]
+                        # Older Light Perf groups construct argv outside the resolver.
+                        if tier_name == "light_perf" and "groups" in tier_cfg:
                             continue
-                        resolved = _resolve_recipe_from_doc(
-                            rec_doc,
-                            recipe_label=rec_rel,
-                            policy=pol_doc,
-                            policy_label=pol_rel,
-                            tier=tier_name,
-                            base_env={},
-                        )
-                        gate_key = (
-                            rec_rel,
-                            resolved["variant"],
-                            resolved["hardware"],
-                            resolved["preset"],
-                        )
-                        gate_tiers_by_key.setdefault(gate_key, set()).add(tier_name)
-                        env = {
-                            **resolved["server_env"],
-                            **resolved.get("runtime_env", {}),
-                        }
-                        entries[("policy", f"{slug}:{tier_name}")] = {
-                            "label": f"policy:{slug}",
-                            "tier": tier_name,
-                            "argv": list(resolved["argv"]),
-                            "env": dict(sorted(env.items())),
-                        }
+                        for preset in tier_cfg.get("presets", [None]):
+                            resolved = _resolve_recipe_from_doc(
+                                rec_doc,
+                                recipe_label=rec_rel,
+                                policy=pol_doc,
+                                policy_label=pol_rel,
+                                tier=tier_name,
+                                preset=preset,
+                                base_env={},
+                            )
+                            gate_key = (
+                                rec_rel,
+                                resolved["variant"],
+                                resolved["hardware"],
+                                resolved["preset"],
+                            )
+                            gate_tiers_by_key.setdefault(gate_key, set()).add(tier_name)
+                            env = {
+                                **resolved["server_env"],
+                                **resolved.get("runtime_env", {}),
+                            }
+                            suffix = f":{preset}" if preset else ""
+                            entries[("policy", f"{slug}:{tier_name}{suffix}")] = {
+                                "label": f"policy:{slug}{suffix}",
+                                "tier": tier_name,
+                                "argv": list(resolved["argv"]),
+                                "env": dict(sorted(env.items())),
+                            }
                 except ValidationError as exc:
                     if strict:
                         raise
@@ -6984,7 +7151,7 @@ def render_resolved_diff_markdown(
                 "",
                 "- [ ] **Preserved capabilities & intentional command diff**: Required serving capabilities (topology/parallelism, quantization/KV dtype, tool-call & reasoning parsers, speculative decoding) are preserved, and every `base -> head` change above is intentional.",
                 "- [ ] **Behavioral assertion beyond HTTP 200**: Verified non-empty generation (`content` or `reasoning_content`), complete SSE `[DONE]` framing, and/or bounded GSM8K accuracy.",
-                "- [ ] **Recipe gates & verification links**: Ran `ppu_recipe.py validate --all` + `render-matrix --check`, preserved the Recipe accuracy golden and sampling contract, and linked verification evidence.",
+                "- [ ] **Recipe gates & verification links**: Ran `ppu_recipe.py validate --all`, reviewed the generated matrix and command diff, preserved the Recipe accuracy golden and sampling contract, and linked verification evidence.",
             ]
         )
 
@@ -7305,7 +7472,8 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help=(
-            "Target Markdown path (default: stdout, or tests/ppu/README.md with --check)"
+            "Target Markdown path (default: stdout, or "
+            "tests/ppu/recipe-matrix.generated.md with --check)"
         ),
     )
     rmat.add_argument(
@@ -7439,7 +7607,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"matrix doc missing: {check_path}. Regenerate with:\n"
                     "  python3 scripts/ci/ppu_recipe.py render-matrix "
-                    "--output tests/ppu/README.md",
+                    "--output tests/ppu/recipe-matrix.generated.md",
                     file=sys.stderr,
                 )
                 return 1
@@ -7448,7 +7616,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"matrix doc out of date: {check_path}. Regenerate with:\n"
                     "  python3 scripts/ci/ppu_recipe.py render-matrix "
-                    "--output tests/ppu/README.md",
+                    "--output tests/ppu/recipe-matrix.generated.md",
                     file=sys.stderr,
                 )
                 return 1

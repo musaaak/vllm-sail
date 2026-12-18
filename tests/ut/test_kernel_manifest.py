@@ -599,7 +599,6 @@ def test_sm100_hc_exclusion_and_marlin_schemas_follow_real_bindings(
         "rms_norm_per_block_quant",
         "silu_and_mul_per_block_quant",
         "fused_qk_norm_rope",
-        "fused_deepseek_v4_kv_rope_insert",
     ],
 )
 def test_model_kernel_dependencies_are_compiled_and_bound(shipped, op):

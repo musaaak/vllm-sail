@@ -15,7 +15,7 @@ recipes/
 ```
 
 CI execution policies remain under [`tests/ppu/policy/`](../tests/ppu/policy)
-and the generated CI matrix lives at [`tests/ppu/README.md`](../tests/ppu/README.md).
+and the [CI matrix guide](../tests/ppu/README.md) links to the Wiki and local render commands.
 For authoring rules, hardware-precision bindings, and CI gate admission rules,
 see [`tests/ppu/AUTHORING.md`](../tests/ppu/AUTHORING.md).
 
@@ -30,8 +30,8 @@ python3 scripts/ci/ppu_recipe.py validate --all
 # Validate against the real vllm serve argparse parser (inside a vLLM + vllm-sail env)
 python3 scripts/ci/ppu_recipe.py validate --all --require-vllm-parser
 
-# Regenerate / check the CI matrix doc
-python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md
+# Render / check the local CI matrix
+python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/recipe-matrix.generated.md
 python3 scripts/ci/ppu_recipe.py render-matrix --check
 
 # Export resolved bundle IR for downstream best-practice doc generators

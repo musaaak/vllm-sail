@@ -49,7 +49,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_UPSTREAM_REPO = "vllm-project/vllm"
 DEFAULT_UPSTREAM_URL = "https://github.com/vllm-project/vllm.git"
 DEFAULT_VERIFIED_PIN_FILE = REPO_ROOT / ".github" / "vllm-main-verified.commit"
-DEFAULT_RELEASE_TAG_FILE = REPO_ROOT / ".github" / "vllm-release-tag.commit"
+# Exclusive lower bound for RC polling, independent of the verified upstream pin.
+DEFAULT_RC_BASELINE_TAG = "v0.31.0"
 DEFAULT_KERNEL_MANIFEST = REPO_ROOT / "csrc" / "upstream" / "manifest.toml"
 PROBE_CRON = "30 22 * * *"
 DAILY_PIN_CRON = "41 1 * * *"
@@ -3405,7 +3406,11 @@ def advance_cursor(
     )
 
     def _merge_patch_fingerprints() -> None:
-        if cpu_status == "pass" and patch_fingerprints:
+        if (
+            cpu_status == "pass"
+            and status not in ("fail", "infra_error")
+            and patch_fingerprints
+        ):
             for k, v in patch_fingerprints.items():
                 assert_zero_sensitive_leaks(k)
                 if (
@@ -6845,11 +6850,20 @@ def run_sdk_cpu_fast_check(
         if max_rank is not None and max_rank <= 2:
             return _write_result(ProbeOutcome(status="pass"))
 
-        # Step 3: check_patch_drift.py (incremental vs known baseline soft drift)
-        drift_json = output_json.parent / "patch-drift-eval.json"
+        # Step 3: compare identical patch targets at the verified and probe SHAs.
+        # The drift subprocess runs from /tmp, outside the caller's checkout.
+        drift_json = output_json.parent.resolve() / "patch-drift-eval.json"
+        drift_json.unlink(missing_ok=True)
         drift_cmd = [
             python_exe,
-            str(sail_root / "tools" / "check_patch_drift.py"),
+            str(sail_root.resolve() / "tools" / "check_patch_drift.py"),
+            "--vllm-src",
+            str(vllm_src.resolve()),
+            "--verified-commit",
+            pin,
+            "--candidate-commit",
+            target,
+            "--fetch-missing",
             "--json-output",
             str(drift_json),
         ]
@@ -6857,7 +6871,7 @@ def run_sdk_cpu_fast_check(
             drift_cmd.extend(
                 [
                     "--previous-baseline",
-                    str(previous_baseline),
+                    str(previous_baseline.resolve()),
                     "--allow-known-soft-drift",
                 ]
             )
@@ -6868,7 +6882,7 @@ def run_sdk_cpu_fast_check(
         )
         drift = subprocess.run(
             drift_cmd,
-            cwd=str(sail_root),
+            cwd="/tmp",
             env={**env, "PYTHONPATH": drift_pypath},
             capture_output=True,
             encoding="utf-8",
@@ -9933,7 +9947,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
     )
     p_route.add_argument(
-        "--release-tag-file", type=Path, default=DEFAULT_RELEASE_TAG_FILE
+        "--release-tag-file",
+        type=Path,
+        help=f"Override the RC polling baseline (default {DEFAULT_RC_BASELINE_TAG})",
     )
     p_route.add_argument("--gear", choices=VALID_GEARS, default="auto")
     p_route.add_argument("--schedule-cron", default="")
@@ -10223,7 +10239,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         ls_data = parse_ls_remote(raw_ls)
         verified_pin = args.verified_pin_file.read_text(encoding="utf-8").strip()
-        release_tag = args.release_tag_file.read_text(encoding="utf-8").strip()
+        release_tag = (
+            args.release_tag_file.read_text(encoding="utf-8").strip()
+            if args.release_tag_file is not None
+            else DEFAULT_RC_BASELINE_TAG
+        )
         cursor = _load_cursor_file(args.cursor_file)
         changed = (
             parse_changed_paths_lines(

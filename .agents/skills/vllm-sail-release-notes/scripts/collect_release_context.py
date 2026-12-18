@@ -19,14 +19,15 @@ PR_BATCH_SIZE = 25
 MAX_ORIGIN_PRS = 40
 WATCHED_FILES = (
     ".github/vllm-main-verified.commit",
-    ".github/vllm-release-tag.commit",
     "vllm_sail/envs.py",
     "requirements/ppu.txt",
     "pyproject.toml",
     "docs/user_guide/supported_features.md",
     "docs/user_guide/configuration.md",
     "docs/getting_started/installation.md",
-    "tests/ppu/README.md",
+    "recipes/models/",
+    "tests/ppu/policy/",
+    "tests/e2e/models/_golden/",
     "scripts/ci/ppu_sanity_810e.json",
     "scripts/ci/ppu_sanity_890.json",
     "scripts/ci/ppu_e2e_models.json",
@@ -321,8 +322,8 @@ def render_summary(context: dict[str, Any]) -> str:
         f"- **SAIL tag commits:** `{from_tag}` (`{context['git']['from_commit'][:12]}`) -> `{to_tag}` (`{context['git']['to_commit']}`)"
     )
     lines.append(
-        f"- **Upstream vLLM pin:** `{context['git']['upstream_pin_from']}` ({context['git']['upstream_tag_from']}) -> "
-        f"`{context['git']['upstream_pin_to']}` ({context['git']['upstream_tag_to']})"
+        f"- **Upstream vLLM pin:** `{context['git']['upstream_pin_from']}` -> "
+        f"`{context['git']['upstream_pin_to']}`"
     )
     manifest = context.get("manifest")
     if manifest:
@@ -583,18 +584,6 @@ def main() -> int:
             "upstream_pin_to": (
                 try_git_show(
                     args.to_tag, ".github/vllm-main-verified.commit", cwd=repo_root
-                )
-                or ""
-            ).strip(),
-            "upstream_tag_from": (
-                try_git_show(
-                    args.from_tag, ".github/vllm-release-tag.commit", cwd=repo_root
-                )
-                or ""
-            ).strip(),
-            "upstream_tag_to": (
-                try_git_show(
-                    args.to_tag, ".github/vllm-release-tag.commit", cwd=repo_root
                 )
                 or ""
             ).strip(),

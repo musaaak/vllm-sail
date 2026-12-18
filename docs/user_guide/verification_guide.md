@@ -42,12 +42,11 @@ From the plugin checkout, using its test environment:
 python -m pytest tests/ut -q
 ```
 
-The Python 3.10–3.13 CPU matrix uses only `requirements/dev.txt` and selects UT
+The Python 3.12 CPU job uses only `requirements/dev.txt` and selects UT
 that need no torch, vLLM, upstream checkout or device. The PPU pin-UT lane runs
 the remaining source, installed-runtime and device UT with the exact upstream
-checkout prepared. The selections are complementary: each UT belongs to one
-runner tier, though CPU tests repeat across Python versions. Investigate failures
-and report skips; skips are not passing runtime evidence.
+checkout prepared. Each UT belongs to one runner tier. Investigate failures
+and report skips separately from passing tests.
 
 Compatibility UT may intentionally import the plugin checkout beside installed
 vLLM and torch. Record those import paths and set `VLLM_SOURCE_ROOT` to the same
@@ -79,8 +78,10 @@ not establish that module imports, patch installation or device inference work.
 The [CPU UT workflow](../../.github/workflows/ut.yaml) runs automatically on
 `pull_request` for PRs targeting `main` or `master` and on `push` to either
 branch. It also supports `workflow_dispatch`. The `CPU UT` check gates each PR
-on all four Python versions (3.10–3.13) passing on the PR merge ref; it does
-not wait for `/ci run`.
+on the Python 3.12 result for the PR merge ref, independently of `/ci run`.
+PR and manual dispatch runs upload coverage to Codecov with the `cpu-ut` flag.
+Push runs still collect coverage but skip the upload because protected branches
+require authentication.
 
 An authorized [`/ci run`](../../.github/workflows/ppu-pr-ci.yaml) runs the PPU
 hardware lanes on the PR head and reports a separate `PPU CI` status. For PRs
@@ -91,7 +92,7 @@ builds or recipes.
 
 | Job | Environment and checks | Failure handling |
 | --- | --- | --- |
-| CPU UT | Python 3.10–3.13; only `requirements/dev.txt`; excludes `upstream_source`, `requires_runtime`, `ppu`, `cap80` and `cap89`; branch coverage | Test failure fails the workflow; coverage-upload failure does not |
+| CPU UT | Python 3.12; only `requirements/dev.txt`; excludes `upstream_source`, `requires_runtime`, `ppu`, `cap80` and `cap89`; branch coverage | Test failure fails the workflow; coverage-upload failure does not |
 | PPU pin UT | Installed vLLM, SAIL PyTorch, profiling tooling and PPU runtime; runs the complementary source/runtime/device UT selection | Missing source or test failure fails the PPU gate |
 
 The selections are disjoint and cover all collected UT. Runtime requirements
@@ -106,12 +107,39 @@ that source path, so source contracts and independent packing references cannot
 silently fall back to an absent checkout. Update the pin only after qualifying
 that exact revision. Repository branch protection determines the merge gate.
 
-The separate [upstream canary](../../.github/workflows/upstream-canary.yaml) runs
-weekly on Tuesday at 03:17 UTC and on manual dispatch. It installs upstream
-`main` and checks patch drift. A drift failure opens or updates the tracking
-issue and fails the job. Installation failure stops before that report step.
-This scheduled check does not replace PR checks, and none of these public CPU
-jobs runs PPU inference or `tests/e2e`.
+### Upstream post-merge compatibility
+
+The [upstream canary](../../.github/workflows/upstream-canary.yaml) tracks
+upstream changes separately from PR checks. It supports manual dispatch and
+two daily schedules when enabled. The automatic run can prioritize a release
+candidate over upstream `main`. Choose `gear=probe` to test a specific commit.
+
+```bash
+# Set VLLM_SHA to the full 40-character upstream commit to test.
+gh workflow run upstream-canary.yaml -R vllm-project/vllm-sail --ref main \
+  -f gear=probe -f upstream_ref="${VLLM_SHA:?set VLLM_SHA}"
+```
+
+Here `--ref` selects SAIL code and `upstream_ref` selects vLLM. Probes share
+history and can update tracking issues. Leave `last_green_sha` unset to use
+verified controls. Use `force=true` only when fresh evidence is needed for an
+already tested revision, since it also bypasses the PPU skip rules.
+
+Read `public-summary.json` in the `upstream-post-merge-public-*` artifact.
+Check `gear`, `status`, `commits` and `checks` before interpreting a green run.
+
+- For a failed probe, use `triage.stage`, `triage.target_signature` and the
+  `bisect` range. A CPU contract failure stops before patch drift and PPU
+  smoke. Reproduce it against each reported endpoint with the command below.
+- `daily_pin_bump` uses eligible probe history to open or update a pin PR.
+  A `noop` supplies no new test evidence.
+- Use `rc_qualify` for a release candidate or release branch. Check the
+  individual PPU pin UT and recipe sanity jobs for coverage.
+
+```bash
+VLLM_SOURCE_ROOT=/path/to/vllm-at-endpoint python -m pytest \
+  tests/ut/test_patch_contracts.py -q -m upstream_source --require-upstream-source
+```
 
 ### Recipe sanity results
 
@@ -120,9 +148,11 @@ PRs on pre-Recipe branches run the legacy Qwen smoke, which is also available
 through the manual PPU debug workflow.
 Nightly runs Recipe `model_sanity` (GSM8K and micro-E2E). Set
 `PPU_RECIPE_PUBLIC_ENABLED=true`; there is no fallback when Recipe CI is disabled.
-Leave `models` blank or use `recipe:all` for all runnable policies, or select a
-subset with `recipe:<slug1,slug2>`. The optional `light_perf:deepseek-v4.1-flash`
-lane requires wheels from the same run. See the [Recipe CI matrix](../../tests/ppu/README.md)
+Leave `models` blank or use `recipe:all` for all runnable policies. Full runs
+that build wheels also run the eligible M890 Light Perf policies. Use
+`recipe:<slug1,slug2>` for a Model Sanity subset or
+`light_perf:deepseek-v4.1-flash` for a single performance policy with
+same-run wheels. See the [Recipe CI matrix](../../tests/ppu/README.md)
 for PR and Nightly policy coverage.
 
 The runner administrator must
@@ -160,54 +190,29 @@ were produced, even when a failed recipe did not write a result summary.
 
 ### Upstream test reuse
 
-Upstream reuse runs on a single M890 card in the authorized PPU pipeline, not
-automatically on PRs or a nightly schedule. Trusted CI selects its Docker
-runtime in the workflow. PR Preview uses the runner's existing runtime.
-Upstream reuse enables the SAIL plugin with the validated CI wheels and
-preserves the image's torch/torchvision stack. It reuses the image's pytest,
-tblib, Numba and Transformers when they satisfy the test environment. Older
-images get any missing packages installed under the image constraints.
+[Module inventories and local reproduction](../../tests/upstream_reuse/README.md)
+describe how to select and run whole upstream pytest files. The ordinary PR
+suite includes Spec Decoding. The main Nightly schedule and bot dispatches
+of `recipe:all` on `main` with a wheel build also run KV Cache and Prefix
+Caching. To run just the upstream modules, select `models=upstream_reuse`.
+Nightly reuse uses the PR runtime image and wheels from the same run.
 
-The container reads `HF_HOME=/nas_aisw/datasets/hf_cache` in offline mode. The
-cache and `/nas_aisw/datasets/checkpoints/LLM` are mounted read-only at their host
-paths, so snapshot symlinks into the checkpoint tree remain valid. Imported
-model code uses a writable temporary `HF_MODULES_CACHE`; no checkpoints are
-downloaded or modified. Missing model files still fail strict reuse, including
-cache entries whose snapshot directory exists but is empty. Diagnostics record
-the cache and checkpoint paths.
+The CPU reuse job disables platform plugins and verifies that zero accelerators
+are visible. M890 jobs enable the SAIL plugin and check every visible device.
+Both use the pinned vLLM tests, validated wheels and the SDK and Torch stack
+from the CI image. Each file runs in a fresh process. PPU jobs mount the
+offline Hugging Face cache and checkpoint root read-only. A config fixture
+can supply metadata for a test that needs no model weights.
 
-For a local diagnostic in a prepared CPU environment with the exact upstream
-checkout, run the CPU entries with plugin loading disabled. This checks upstream
-behavior only and is not PPU qualification:
+Check the job summary for file counts, failures, durations and allocations.
+The `reuse-plan-*`, `reuse-shard-*` and `reuse-summary-*` artifacts contain the
+plan, per-file logs, JUnit XML, runtime identities and verified results.
+The gate rejects missing files, shards or ranks, unexpected skips, and files
+without passing tests.
 
-```bash
-VLLM_PLUGINS='' VLLM_TARGET_DEVICE=cpu VLLM_SOURCE_ROOT=/path/to/pinned/vllm \
-  python -m pytest tests/upstream_reuse -q -rs \
-  -m "upstream_source and not ppu" --require-upstream-source \
-  --strict-upstream-reuse --upstream-reuse-target=cpu \
-  --upstream-reuse-report-dir=/path/to/reuse-report
-```
-
-Strict reuse requires each active entry to collect its declared minimum and
-actually pass at least one upstream case. Missing dependencies, import errors,
-empty runs and undeclared skips fail CI. Parked entries do not count as coverage.
-Reviewed skips identify the node, reason and maximum count; an all-skipped entry
-still fails. Reports retain per-entry JUnit XML, logs and execution counts.
-On offline runners, only Hugging Face repositories explicitly declared for the
-selected tests are checked before pytest. Pooling reuse excludes the two
-embedding-dimension cases that require Hugging Face model configuration. The
-39 remaining cases run offline without Hub cache dependencies and are required
-by the gate. This does not qualify either embedding model's support.
-
-The PPU pipeline consumes validated wheels for single-card M890 reuse, records
-source/wheel/upstream identities and verifies installed-package imports and the
-SDK/Torch stack. 810E is explicitly deferred because no CI runner is available.
-The authorized `/ci run` dispatcher uses default-branch workflow definitions;
-new reusable-job wiring becomes active after merge. Before merge, the existing
-`ci-preview` PR path can execute the changed pipeline for validation. Neither a
-local CPU run nor a deferred device establishes M890 or 810E correctness.
-Sources without `scripts/ci/ppu_upstream_reuse.sh`, such as release branches
-cut before this lane, skip M890 reuse and the PPU CI gate accepts that skip.
+The authorized `/ci run` dispatcher loads workflows from the default branch.
+Use `ci-preview` to verify workflow changes before merge. Older release
+branches keep their single-card launcher or skip reuse if they predate it.
 
 ## 3. Run device correctness tests
 
@@ -255,11 +260,11 @@ PyTorch reference. On PPU, a missing native dispatch registration fails the
 suite rather than skipping it.
 
 Coverage includes all supported head ratios, BF16/FP32 recurrent state and norm
-weights, FP16/BF16/FP32 gate bias, SiLU/sigmoid output gates, MTP lengths 1–8,
+weights, FP16/BF16/FP32 gate bias, SiLU/sigmoid output gates, MTP lengths 1–16,
 strided rows and state slots, padding and NULL slots, and repeated accepted-token
 rewind with changing request lengths. Every round checks outputs, candidate
-state writes, unused state storage and output-buffer guards. The suite also
-tests numerical boundaries and the layer's post-convolution entry point.
+state writes, unused state storage and output-buffer guards. Layer tests cover
+Triton fallback at width 17 and with `beta_scale=2.0`.
 
 The native-versus-Triton output keeps upstream's relative-L2 limit of `5e-4`;
 pointwise output/state comparisons retain the upstream model-path tolerances

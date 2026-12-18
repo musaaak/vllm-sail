@@ -21,7 +21,6 @@ stays CPU-only.
 
 from __future__ import annotations
 
-import json
 import os
 import warnings
 from collections.abc import Mapping
@@ -354,31 +353,6 @@ def _checkpoint_identity(checkpoint: Any, llm: Any = None) -> dict[str, Any] | N
         "checkpoint_tail": _checkpoint_tail(checkpoint),
         "quantization": _quantization_info(llm),
     }
-
-
-# ===================================================================
-# Golden file path helpers
-# ===================================================================
-
-
-def _model_from_path(golden_path: Path, chip: str) -> str:
-    """Derive model key from ``<model>_<chip>.json``."""
-    stem = golden_path.stem
-    suffix = f"_{chip}"
-    if stem.endswith(suffix):
-        return stem[: -len(suffix)]
-    return stem
-
-
-def _pending_path(golden_path: Path) -> Path:
-    """Pending-review sibling of a formal golden."""
-    return golden_path.with_name(golden_path.stem + PENDING_REVIEW_SUFFIX)
-
-
-def _write_golden(record: Mapping[str, Any], golden_path: Path) -> None:
-    """Write a golden JSON record atomically."""
-    golden_path.parent.mkdir(parents=True, exist_ok=True)
-    golden_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
 
 
 # ===================================================================

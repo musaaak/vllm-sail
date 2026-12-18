@@ -470,6 +470,10 @@ def test_quant_registration_is_lazy_idempotent_and_preserves_v4(modules, ppu):
     )
     modules("vllm_sail.models.deepseek_v4.quant_config", DeepseekV4FP8Config=v4)
     modules("vllm_sail.models.deepseek_v41.quant_config", DeepseekV41FP8Config=v41)
+    inkling = type(
+        "Inkling", (), {"get_name": staticmethod(lambda: "inkling2_ppu_mixed")}
+    )
+    modules("vllm_sail.models.inkling2.quant_config", PPUInkling2MixedConfig=inkling)
     conversions = []
     for module_name, class_name, name in (
         ("fp8_to_int8", "Fp8ToInt8Config", "fp8-to-int8"),
@@ -487,7 +491,12 @@ def test_quant_registration_is_lazy_idempotent_and_preserves_v4(modules, ppu):
     registry.register()
     registry.register()
     assert calls == [("mixed_precision_w4", mixed)] + (
-        conversions + [("deepseek_v4_fp8", v4), ("deepseek_v41_fp8", v41)]
+        conversions
+        + [
+            ("inkling2_ppu_mixed", inkling),
+            ("deepseek_v4_fp8", v4),
+            ("deepseek_v41_fp8", v41),
+        ]
         if ppu
         else []
     )
@@ -619,22 +628,11 @@ def test_v41_projection_preserves_weights_and_uses_bf16_helper(
     assert attn._forward_prefill is Upstream._forward_prefill
 
 
-@pytest.mark.parametrize(
-    "ppu,capability,contract",
-    [
-        (True, (8, 0), True),
-        (True, (8, 0), False),
-        (True, (8, 9), True),
-        (True, (8, 9), False),
-        (True, (9, 0), True),
-        (False, (8, 0), True),
-        (False, (8, 9), True),
-    ],
-)
+@pytest.mark.parametrize("ppu,contract", [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("weight_dtype", ["int8", "bf16"])
 @pytest.mark.parametrize("num_heads", [2, 4, 8, 16, 32, 64])
 def test_v41_projection_dispatches_by_quantization(
-    modules, ppu, capability, contract, weight_dtype, num_heads
+    modules, ppu, contract, weight_dtype, num_heads
 ):
     calls = []
 

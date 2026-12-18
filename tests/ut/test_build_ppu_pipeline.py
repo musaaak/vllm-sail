@@ -716,26 +716,24 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
     unit_tests = yaml.safe_load((WORKFLOW.parent / "ut.yaml").read_text())
     assert set(unit_tests["jobs"]) == {"cpu-unit-tests", "cpu-ut-gate"}
     cpu = unit_tests["jobs"]["cpu-unit-tests"]
-    commands = [
+    (command,) = [
         shlex.split(step["run"].splitlines()[0].removesuffix(" <<'PY'"))
         for step in cpu["steps"]
         if "pytest" in step.get("run", "")
     ]
-    assert len(commands) == 2
     narrowing = {"-m", "-k", "--deselect", "--ignore", "--ignore-glob"}
-    for command in commands:
-        if command[:2] == ["python", "-"]:
-            command = ["python", *command[2:]]
-        assert command[:7] == ["python", "-m", "pytest", "tests/ut", "-q", "-rs", "-m"]
-        assert command[7] == (
-            "not upstream_source and not requires_runtime and not ppu "
-            "and not cap80 and not cap89"
-        )
-        assert not [
-            arg
-            for arg in command[8:]
-            if arg.split("=")[0] in narrowing or arg.startswith(("-k", "-m"))
-        ]
+    if command[:2] == ["python", "-"]:
+        command = ["python", *command[2:]]
+    assert command[:7] == ["python", "-m", "pytest", "tests/ut", "-q", "-rs", "-m"]
+    assert command[7] == (
+        "not upstream_source and not requires_runtime and not ppu "
+        "and not cap80 and not cap89"
+    )
+    assert not [
+        arg
+        for arg in command[8:]
+        if arg.split("=")[0] in narrowing or arg.startswith(("-k", "-m"))
+    ]
     pin = (ROOT / "scripts/ci/ppu_pin_ut.sh").read_text()
     assert '-m "upstream_source or requires_runtime or ppu or cap80 or cap89"' in pin
     assert "--require-upstream-source" in pin
@@ -912,7 +910,11 @@ def test_image_stack_cli_capture_verify_and_refuse_mutation(tmp_path):
                 str(output),
                 *extra,
             ],
-            env={**os.environ, "PYTHONPATH": str(site)},
+            env={
+                **os.environ,
+                "PYTHONPATH": str(site),
+                "PPU_TORCH_ARCHIVE_URL": "not-a-url?query-secret",
+            },
             capture_output=True,
             text=True,
             cwd=tmp_path,
@@ -925,6 +927,13 @@ def test_image_stack_cli_capture_verify_and_refuse_mutation(tmp_path):
     verified = run("verify")
     assert verified.returncode == 0, verified.stderr
     assert "stack_unchanged=true" in verified.stdout
+    stock = output.read_text()
+    output.write_text(json.dumps({**json.loads(stock), "torch_archive_url": TORCH_URL}))
+    refused = run("verify")
+    assert refused.returncode != 0
+    assert "image stack changed: unexpected fields" in refused.stderr
+    assert_no_torch_url(refused.stdout, refused.stderr)
+    output.write_text(stock)
     (sdk / "hgcc").write_bytes(b"changed")
     refused = run("verify")
     assert refused.returncode != 0
@@ -933,10 +942,22 @@ def test_image_stack_cli_capture_verify_and_refuse_mutation(tmp_path):
 
 def test_torch_override_is_content_pinned(image_stack):
     assert image_stack.TORCH_OVERRIDE == {
-        "torch_archive_url": "https://art-pub.eng.t-head.cn/artifactory/apackage/daily/ppu.2v2_release/latest/PPU_SDK_PYPI/pytorch/ppu_sdk_hggcrt3-pytorch2.13.0-ubuntu2404-py312.tar.gz",
         "torch_archive_sha256": "63e23fedca52f1039b2deac29aa37d7b88d8ba7413f9b5600d223ffb095ec1f7",
         "torch_wheel_sha256": "24a95ab1e6bbc9d8dd61a4347020dd1975e7bdfb06e2110bbc618874a8675760",
     }
+
+
+TORCH_URL = "https://artifacts.example.invalid/torch.tar.gz?signature=query-secret"
+TORCH_LEAKS = (
+    "artifacts.example.invalid",
+    "signature=",
+    "query-secret",
+    "derived-secret",
+)
+
+
+def assert_no_torch_url(*texts):
+    assert all(secret not in text for text in texts for secret in TORCH_LEAKS)
 
 
 @pytest.fixture
@@ -945,8 +966,16 @@ def torch_archive(image_stack, tmp_path, monkeypatch):
     import io
     import tarfile
 
-    archive = tmp_path / "torch.tar.gz"
+    archive = tmp_path / "test-archive.tar.gz"
     wheel_data = b"verified torch wheel"
+    monkeypatch.setenv("PPU_TORCH_ARCHIVE_URL", TORCH_URL)
+
+    def open_archive(self, url, *, timeout):
+        assert url == TORCH_URL
+        assert timeout == 90
+        return archive.open("rb")
+
+    monkeypatch.setattr(image_stack.urllib.request.OpenerDirector, "open", open_archive)
 
     def create(names):
         with tarfile.open(archive, "w:gz") as target:
@@ -958,13 +987,11 @@ def torch_archive(image_stack, tmp_path, monkeypatch):
             image_stack,
             "TORCH_OVERRIDE",
             {
-                "torch_archive_url": archive.as_uri(),
                 "torch_archive_sha256": hashlib.sha256(
                     archive.read_bytes()
                 ).hexdigest(),
                 "torch_wheel_sha256": hashlib.sha256(wheel_data).hexdigest(),
             },
-            raising=False,
         )
         return archive
 
@@ -975,6 +1002,58 @@ def torch_archive(image_stack, tmp_path, monkeypatch):
         ]
     )
     return create
+
+
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        (None, "required"),
+        ("", "required"),
+        (TORCH_URL.replace("https", "http"), "HTTPS"),
+        (TORCH_URL.replace("https", "file"), "HTTPS"),
+        (TORCH_URL.replace("://", "://user:query-secret@"), "inline credentials"),
+        (TORCH_URL.replace("://", "://user@"), "inline credentials"),
+        (TORCH_URL.replace(".invalid", ".invalid:99999"), "valid URL"),
+        (TORCH_URL.replace(".invalid", ".invalid\\other"), "valid URL"),
+        (TORCH_URL.replace(".invalid", ".invalid\n"), "valid URL"),
+        (TORCH_URL.replace(".invalid", ".invalid:query-secret"), "valid URL"),
+        ("https:///query-secret", "valid URL"),
+        ("not-a-url?query-secret", "valid URL"),
+    ],
+)
+def test_prepare_rejects_invalid_source_before_io(
+    image_stack, tmp_path, monkeypatch, capsys, url, message
+):
+    if url is None:
+        monkeypatch.delenv("PPU_TORCH_ARCHIVE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PPU_TORCH_ARCHIVE_URL", url)
+    monkeypatch.setattr(
+        image_stack.urllib.request,
+        "build_opener",
+        lambda *a: pytest.fail("invalid source must not reach the downloader"),
+    )
+    output = tmp_path / "stack.json"
+    constraints = tmp_path / "constraints.txt"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stack",
+            "prepare",
+            "--sdk",
+            str(tmp_path / "nonexistent-sdk"),
+            "--output",
+            str(output),
+            "--constraints",
+            str(constraints),
+        ],
+    )
+    with pytest.raises(ValueError, match=f"PPU_TORCH_ARCHIVE_URL.*{message}") as caught:
+        image_stack.main()
+    assert_no_torch_url(*capsys.readouterr(), str(caught.value))
+    assert not output.exists()
+    assert not constraints.exists()
 
 
 def test_prepare_installs_only_verified_torch_and_keeps_other_packages(
@@ -1000,6 +1079,8 @@ def test_prepare_installs_only_verified_torch_and_keeps_other_packages(
         assert Path(command[-1]).name == "torch-2.13.0-cp312-cp312-linux_x86_64.whl"
         assert Path(command[-1]).read_bytes() == b"verified torch wheel"
         assert "PIP_CONSTRAINT" not in kwargs["env"]
+        assert "PPU_TORCH_ARCHIVE_URL" not in kwargs["env"]
+        assert_no_torch_url(*command)
         assert kwargs["check"] is True
 
     monkeypatch.setattr(subprocess, "run", install)
@@ -1011,29 +1092,28 @@ def test_prepare_installs_only_verified_torch_and_keeps_other_packages(
 
 @pytest.mark.parametrize("failure", ["timeout", "connection", "read", "http503"])
 def test_prepare_retries_transient_download_before_installing(
-    image_stack, stack_trees, torch_archive, monkeypatch, failure
+    image_stack, stack_trees, torch_archive, monkeypatch, capsys, failure
 ):
     import io
     import time
     import urllib.error
 
-    original_open = image_stack.urllib.request.urlopen
+    opener = image_stack.urllib.request.OpenerDirector
+    original_open = opener.open
     attempts, delays, installs, responses = [], [], [], []
     errors = {
-        "timeout": TimeoutError("download timed out"),
-        "connection": urllib.error.URLError(ConnectionResetError("connection reset")),
-        "http503": urllib.error.HTTPError(
-            "https://example.invalid", 503, "busy", {}, None
-        ),
+        "timeout": TimeoutError(TORCH_URL),
+        "connection": urllib.error.URLError(ConnectionResetError("derived-secret")),
+        "http503": urllib.error.HTTPError(TORCH_URL, 503, "derived-secret", {}, None),
     }
 
     class InterruptedResponse(io.BytesIO):
         def read(self, size=-1):
             if self.tell():
-                raise ConnectionResetError("download interrupted")
+                raise ConnectionResetError("derived-secret")
             return super().read(5)
 
-    def open_archive(url, *, timeout):
+    def open_archive(self, url, *, timeout):
         attempts.append((url, timeout))
         if len(attempts) <= 2:
             if failure != "read":
@@ -1041,77 +1121,75 @@ def test_prepare_retries_transient_download_before_installing(
             response = InterruptedResponse(b"partial archive")
             responses.append(response)
             return response
-        return original_open(url, timeout=timeout)
+        return original_open(self, url, timeout=timeout)
 
     def install(command, **kwargs):
         assert Path(command[-1]).read_bytes() == b"verified torch wheel"
         installs.append(command)
 
     monkeypatch.setattr(image_stack, "package_versions", lambda: {})
-    monkeypatch.setattr(image_stack.urllib.request, "urlopen", open_archive)
+    monkeypatch.setattr(opener, "open", open_archive)
     monkeypatch.setattr(time, "sleep", delays.append)
     monkeypatch.setattr(subprocess, "run", install)
     image_stack.install_torch(stack_trees[0])
-    assert attempts == [(image_stack.TORCH_OVERRIDE["torch_archive_url"], 90)] * 3
+    assert attempts == [(TORCH_URL, 90)] * 3
     assert delays == [1, 2]
     assert len(installs) == 1
     assert all(response.closed for response in responses)
+    logs = capsys.readouterr()
+    assert "retrying in 1s" in logs.err and "retrying in 2s" in logs.err
+    assert_no_torch_url(*logs)
 
 
-def test_prepare_download_stops_after_three_attempts(
-    image_stack, stack_trees, monkeypatch
+@pytest.mark.parametrize(
+    ("kind", "expected_delays"), [("timeout", [1, 2]), ("http404", []), ("invalid", [])]
+)
+def test_prepare_download_failure_is_sanitized(
+    image_stack, stack_trees, monkeypatch, capsys, kind, expected_delays
 ):
     import time
+    import traceback
+    import urllib.error
 
-    failure = TimeoutError("download timed out")
+    failure = {
+        "timeout": TimeoutError(TORCH_URL),
+        "http404": urllib.error.HTTPError(TORCH_URL, 404, "derived-secret", {}, None),
+        "invalid": ValueError("derived-secret"),
+    }[kind]
     attempts, delays = [], []
+    monkeypatch.setenv("PPU_TORCH_ARCHIVE_URL", TORCH_URL)
 
-    def open_archive(*args, **kwargs):
-        attempts.append(args)
+    def open_archive(self, url, *, timeout):
+        attempts.append((url, timeout))
         raise failure
 
     monkeypatch.setattr(image_stack, "package_versions", lambda: {})
-    monkeypatch.setattr(image_stack.urllib.request, "urlopen", open_archive)
+    monkeypatch.setattr(image_stack.urllib.request.OpenerDirector, "open", open_archive)
     monkeypatch.setattr(time, "sleep", delays.append)
     monkeypatch.setattr(
         subprocess,
         "run",
         lambda *a, **kw: pytest.fail("failed downloads must not reach installation"),
     )
-    with pytest.raises(TimeoutError) as caught:
+    with pytest.raises(ValueError, match="Torch archive download failed") as caught:
         image_stack.install_torch(stack_trees[0])
-    assert caught.value is failure
-    assert len(attempts) == 3
-    assert delays == [1, 2]
-
-
-def test_prepare_does_not_retry_http_not_found(image_stack, stack_trees, monkeypatch):
-    import time
-    import urllib.error
-
-    failure = urllib.error.HTTPError(
-        "https://example.invalid", 404, "missing", {}, None
+    assert attempts == [(TORCH_URL, 90)] * (len(expected_delays) + 1)
+    assert delays == expected_delays
+    assert caught.value.__context__ is None
+    assert_no_torch_url(
+        *capsys.readouterr(), "".join(traceback.format_exception(caught.value))
     )
-    attempts = []
 
-    def open_archive(*args, **kwargs):
-        attempts.append(args)
-        raise failure
 
-    monkeypatch.setattr(image_stack, "package_versions", lambda: {})
-    monkeypatch.setattr(image_stack.urllib.request, "urlopen", open_archive)
-    monkeypatch.setattr(
-        time, "sleep", lambda _: pytest.fail("permanent errors must not be retried")
-    )
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *a, **kw: pytest.fail("failed downloads must not reach installation"),
-    )
-    with pytest.raises(urllib.error.HTTPError) as caught:
-        image_stack.install_torch(stack_trees[0])
-    assert caught.value is failure
-    assert len(attempts) == 1
+@pytest.mark.parametrize(
+    "redirect",
+    [TORCH_URL.replace("https", "http"), TORCH_URL.replace("://", "://user@")],
+)
+def test_prepare_refuses_unsafe_redirect(image_stack, redirect):
+    req = image_stack.urllib.request.Request(TORCH_URL)
+    with pytest.raises(ValueError, match="Invalid Torch archive redirect") as caught:
+        image_stack._HTTPSRedirect().redirect_request(req, None, 302, "", {}, redirect)
+    assert_no_torch_url(str(caught.value))
 
 
 @pytest.mark.parametrize("damage", ["archive", "wheel", "missing", "duplicate"])
@@ -1140,7 +1218,12 @@ def test_prepare_rejects_invalid_torch_before_pip(
         "run",
         lambda *a, **kw: pytest.fail("unverified packages must not be installed"),
     )
-    with pytest.raises(ValueError, match="SHA256|exactly one"):
+    message = (
+        f"SHA256 mismatch for Torch {damage}"
+        if damage in ("archive", "wheel")
+        else "exactly one"
+    )
+    with pytest.raises(ValueError, match=message):
         image_stack.install_torch(stack_trees[0])
 
 
@@ -1181,6 +1264,7 @@ def test_prepare_records_replacement_provenance_and_checks_header(
 
     def install(*args, **kwargs):
         assert "torch" not in sys.modules
+        assert "PPU_TORCH_ARCHIVE_URL" not in kwargs["env"]
         print("pip installation progress", file=kwargs.get("stdout"))
         monkeypatch.setitem(
             sys.modules,
@@ -1201,6 +1285,7 @@ def test_prepare_records_replacement_provenance_and_checks_header(
         with pytest.raises(ValueError, match="compatible_wrapper.h"):
             image_stack.main()
         assert not output.exists()
+        assert_no_torch_url(*capsys.readouterr())
         return
     image_stack.main()
     captured = capsys.readouterr()
@@ -1222,12 +1307,40 @@ def test_prepare_records_replacement_provenance_and_checks_header(
     )
     manifest.write_text(manifest.read_text() + captured.out)
     assert read_diagnostics(manifest)["stack_source"] == "image+torch"
-    observed = json.loads(output.read_text())
+    record = output.read_text()
+    observed = json.loads(record)
     assert observed["stack_source"] == "image+torch"
     assert all(observed[k] == v for k, v in image_stack.TORCH_OVERRIDE.items())
+    assert "torch_archive_url" not in observed
     assert "torch===2.13.0" in constraints.read_text()
-    monkeypatch.setattr(sys, "argv", ["stack", "verify", *argv[2:]])
+    assert_no_torch_url(*captured, record, constraints.read_text())
+
+    class UnreadableEnv:
+        def get(self, key):
+            pytest.fail(f"capture/verify must not read environment variable {key}")
+
+    monkeypatch.setattr(image_stack, "os", SimpleNamespace(environ=UnreadableEnv()))
+    monkeypatch.setattr(
+        sys, "argv", ["stack", "capture", *argv[2:], "--constraints", str(constraints)]
+    )
     image_stack.main()
+    assert json.loads(output.read_text())["stack_source"] == "image"
+    monkeypatch.setattr(sys, "argv", ["stack", "verify", *argv[2:]])
+    for stack in (observed, {**observed, "torch_archive_url": TORCH_URL}):
+        saved = json.dumps(stack)
+        output.write_text(saved)
+        image_stack.main()
+        assert output.read_text() == saved  # Verify does not rewrite legacy records.
+        verified = capsys.readouterr()
+        assert "stack_unchanged=true" in verified.out
+        assert_no_torch_url(*verified)
+    legacy = {**observed, "torch_archive_url": TORCH_URL}
+    for key in ("torch_archive_sha256", "torch_wheel_sha256", "packages", "sdk_sha256"):
+        output.write_text(json.dumps({**legacy, key: "tampered"}))
+        with pytest.raises(ValueError, match=key) as caught:
+            image_stack.main()
+        assert_no_torch_url(str(caught.value))
+    output.write_text(json.dumps(legacy))
     (torch_root / "_C.so").write_bytes(b"modified after preparation")
     with pytest.raises(ValueError, match="torch_sha256"):
         image_stack.main()

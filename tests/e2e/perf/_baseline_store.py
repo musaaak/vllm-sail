@@ -129,26 +129,6 @@ class ComparisonRow(NamedTuple):
     status: str
 
 
-def _median(values: Sequence[float]) -> float:
-    ordered = sorted(float(v) for v in values)
-    count = len(ordered)
-    if count == 0:
-        raise ValueError("cannot take the median of an empty sequence")
-    middle = count // 2
-    if count % 2:
-        return ordered[middle]
-    return (ordered[middle - 1] + ordered[middle]) / 2.0
-
-
-def _p90(values: Sequence[float]) -> float:
-    """Nearest-rank p90; small samples fall back to the maximum."""
-    ordered = sorted(float(v) for v in values)
-    if not ordered:
-        raise ValueError("cannot take the p90 of an empty sequence")
-    index = int(0.9 * (len(ordered) - 1) + 0.5)
-    return ordered[min(index, len(ordered) - 1)]
-
-
 def git_commit(root: Optional[Path] = None) -> str:  # noqa: UP045
     """Best-effort short commit hash of the checkout; ``"unknown"`` off-git."""
     try:

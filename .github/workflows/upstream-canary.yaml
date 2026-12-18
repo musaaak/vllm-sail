@@ -57,6 +57,7 @@ jobs:
         shell: bash
     timeout-minutes: 15
     outputs:
+      verified_pin: ${{ steps.pin.outputs.verified_pin }}
       selected_gear: ${{ steps.route.outputs.selected_gear }}
       target_sha: ${{ steps.route.outputs.target_sha }}
       rc_tag: ${{ steps.route.outputs.rc_tag }}
@@ -75,6 +76,22 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Resolve the verified upstream pin from SAIL main
+        id: pin
+        run: |
+          set -euo pipefail
+          # A manual run can be on a topic branch proposing a new pin.
+          sail_main="${GITHUB_SHA}"
+          if [[ "${GITHUB_REF}" != refs/heads/main ]]; then
+            git fetch --quiet --depth=1 origin refs/heads/main
+            sail_main="$(git rev-parse FETCH_HEAD)"
+          fi
+          verified="$(git show "${sail_main}:.github/vllm-main-verified.commit")"
+          [[ "$verified" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid SAIL main pin" >&2; exit 1; }
+          mkdir -p state
+          printf '%s\n' "$verified" > state/verified.commit
+          printf 'verified_pin=%s\n' "$verified" >> "$GITHUB_OUTPUT"
 
       - name: Discover prior cursor
         id: prior
@@ -309,7 +326,7 @@ jobs:
           fi
 
           # Pre-compute changed upstream paths since last_ppu_green_sha (never a red SHA).
-          verified="$(tr -d '[:space:]' < .github/vllm-main-verified.commit)"
+          verified="$(cat state/verified.commit)"
           if [[ -n "${LAST_GREEN_OVERRIDE}" ]]; then
             if [[ ! "${LAST_GREEN_OVERRIDE}" =~ ^[0-9a-f]{40}$ ]]; then
               echo "last_green_sha override must be a 40-character lowercase hex SHA" >&2
@@ -335,6 +352,7 @@ jobs:
             force_arg=(--force)
           fi
           route_json="$(python3 scripts/ci/ppu_upstream_post_merge.py route \
+            --verified-pin-file state/verified.commit \
             --ls-remote-file state/ls-remote.txt \
             --gear "${REQUESTED_GEAR}" \
             --schedule-cron "${SCHEDULE_CRON}" \
@@ -430,6 +448,7 @@ jobs:
       SAIL_PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
       MAX_JOBS: "16"
       CARGO_BUILD_JOBS: "16"
+      VERIFIED_PIN: ${{ needs.route.outputs.verified_pin }}
       TARGET_SHA: ${{ needs.route.outputs.target_sha }}
       LAST_GREEN_SHA: ${{ needs.route.outputs.last_green_sha }}
       FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
@@ -477,8 +496,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/post-merge-cpu
-          verified_pin="$(tr -d '[:space:]' < .github/vllm-main-verified.commit)"
-          control_sha="${LAST_GREEN_SHA:-$verified_pin}"
+          verified_pin_file=/tmp/post-merge-cpu/verified.commit
+          printf '%s\n' "${VERIFIED_PIN:?Missing route pin}" > "$verified_pin_file"
+          control_sha="${LAST_GREEN_SHA:-$VERIFIED_PIN}"
           cursor_arg=()
           if [[ -f /tmp/post-merge-route/cursor.json ]]; then
             cursor_arg=(--cursor-file /tmp/post-merge-route/cursor.json)
@@ -517,6 +537,7 @@ jobs:
               --vllm-repo /tmp/vllm-src \
               --sail-root "$PWD" \
               --target-sha "${TARGET_SHA}" \
+              --verified-pin-file "$verified_pin_file" \
               --last-green-sha "${control_sha}" \
               --fallback-green-shas "${FALLBACK_GREEN_SHAS}" \
               --rc-tag "${RC_TAG}" \
@@ -531,6 +552,7 @@ jobs:
 
           baseline_arg=()
           if [[ -f /tmp/post-merge-route/cursor.json ]]; then
+            # Preserve CPU acceptance history along with the fingerprints.
             cp /tmp/post-merge-route/cursor.json /tmp/post-merge-cpu/prev-baseline.json
             baseline_arg=(--previous-baseline /tmp/post-merge-cpu/prev-baseline.json)
           fi
@@ -576,6 +598,7 @@ jobs:
               --vllm-src /tmp/vllm-src \
               --sail-root "$PWD" \
               --target-sha "${TARGET_SHA}" \
+              --verified-pin-file "$verified_pin_file" \
               "${baseline_arg[@]}" \
               --output-json /tmp/post-merge-cpu/cpu-result.json
             rc=$?
@@ -612,7 +635,7 @@ jobs:
                 --sail-root "${SAIL_ROOT}" \
                 --sail-wheels-dir /tmp/post-merge-wheels/vllm-sail \
                 --candidate-sha "${CANDIDATE_SHA}" \
-                --verified-pin-file "${SAIL_ROOT}/.github/vllm-main-verified.commit" \
+                --verified-pin-file /tmp/post-merge-cpu/verified.commit \
                 "${base_arg[@]}" \
                 "${stage_arg[@]}" \
                 --pip-index-url "${SAIL_PIP_INDEX_URL}" \
@@ -624,7 +647,7 @@ jobs:
               --fallback-green-shas "${FALLBACK_GREEN_SHAS}" \
               --rc-tag "${RC_TAG}" \
               "${cursor_arg[@]}" \
-              --verified-pin-file .github/vllm-main-verified.commit \
+              --verified-pin-file "$verified_pin_file" \
               --red-sha "${TARGET_SHA}" \
               --probe-cmd "${probe_cmd}" \
               --initial-red-json /tmp/post-merge-cpu/cpu-result.json \
@@ -832,14 +855,16 @@ jobs:
         id: upstream
         env:
           SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          VERIFIED_PIN: ${{ needs.route.outputs.verified_pin }}
         run: |
+          # Wheel identity follows the checkout. Bisect controls follow SAIL main.
           verified="$(tr -d '[:space:]' < "${SOURCE_DIR}/.github/vllm-main-verified.commit")"
           [[ "${verified}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid upstream pin" >&2; exit 1; }
           [[ "${TARGET_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid target SHA" >&2; exit 1; }
           expected="${TARGET_SHA}"
           candidate=""
           if [[ "$expected" != "$verified" ]]; then candidate="$expected"; fi
-          control_sha="${LAST_GREEN_SHA:-$verified}"
+          control_sha="${LAST_GREEN_SHA:-$VERIFIED_PIN}"
           [[ "${control_sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid control SHA" >&2; exit 1; }
           can_bisect=false
           if [[ ( -n "$LAST_GREEN_SHA" && "$LAST_GREEN_SHA" != "$TARGET_SHA" ) || -n "$FALLBACK_GREEN_SHAS" ]]; then
@@ -2277,6 +2302,7 @@ jobs:
       - name: Render and mechanically verify public Console, Summary, Artifact, and Issue payloads
         id: publish
         env:
+          VERIFIED_PIN: ${{ needs.route.outputs.verified_pin }}
           SELECTED_GEAR: ${{ needs.route.outputs.selected_gear || 'probe' }}
           TARGET_SHA: ${{ needs.route.outputs.target_sha || '' }}
           RC_TAG: ${{ needs.route.outputs.rc_tag || '' }}
@@ -2375,7 +2401,9 @@ jobs:
             extra_args+=(--non-ppu-repro-json /tmp/post-merge-meta/non-ppu-repro.json)
           fi
 
+          printf '%s\n' "${VERIFIED_PIN:?Missing route pin}" > /tmp/post-merge-public/verified.commit
           python3 scripts/ci/ppu_upstream_post_merge.py publish \
+            --verified-pin-file /tmp/post-merge-public/verified.commit \
             --gear "${SELECTED_GEAR}" \
             --status "${status}" \
             --sail-sha "${GITHUB_SHA}" \

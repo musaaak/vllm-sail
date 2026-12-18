@@ -149,7 +149,7 @@ def prepare(
         dtype=torch.float16 if soft_fp8.indexer_fp16() else torch.float8_e4m3fn,
     )
     k = key.new_empty((tokens, 1, 256))
-    w = weights.new_empty((1, tokens, 8))
+    w = weights.new_empty((1, tokens, 8), dtype=torch.float32)
     main_q = qkv.new_empty((tokens, qh * 192))
     main_k = qkv.new_empty((tokens, kh * 192))
     main_v = qkv.new_empty((tokens, kh * 192))

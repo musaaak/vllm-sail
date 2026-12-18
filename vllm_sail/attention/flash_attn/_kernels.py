@@ -371,7 +371,6 @@ def flash_attn_varlen_func(
             raise NotImplementedError("FA3 does not support mask_mod")
         if aux_tensors is not None:
             raise NotImplementedError("FA3 does not support aux_tensors")
-        # [Note]: Aone#75639039
         # PPU FA3 use max_seqlen_k to choose tile
         # max_seqlen_k is needed when cu_seqlens_k on prefill
         if cu_seqlens_k is None:
@@ -473,28 +472,6 @@ def sparse_attn_func(
             normalization factor).
     """
     raise RuntimeError("PPU FA do not support sparse_attn now")
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** (-0.5)
-
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    out, softmax_lse = torch.ops.flash_attn.fwd_sparse(
-        q,
-        k,
-        v,
-        block_count,
-        block_offset,
-        column_count,
-        column_index,
-        out,
-        alibi_slopes,
-        dropout_p,
-        softmax_scale,
-        causal,
-        softcap,
-        return_attn_probs and dropout_p > 0,
-        None,
-    )
-    return (out, softmax_lse) if return_softmax_lse else out
 
 
 def sparse_attn_varlen_func(
@@ -560,31 +537,3 @@ def sparse_attn_varlen_func(
             normalization factor).
     """
     raise RuntimeError("PPU FA do not support sparse_attn now")
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** (-0.5)
-
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    out, softmax_lse = torch.ops.flash_attn.varlen_fwd_sparse(
-        q,
-        k,
-        v,
-        block_count,
-        block_offset,
-        column_count,
-        column_index,
-        out,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        None,
-        alibi_slopes,
-        max_seqlen_q,
-        max_seqlen_k,
-        dropout_p,
-        softmax_scale,
-        False,
-        causal,
-        softcap,
-        return_attn_probs and dropout_p > 0,
-        None,
-    )
-    return (out, softmax_lse) if return_softmax_lse else out
