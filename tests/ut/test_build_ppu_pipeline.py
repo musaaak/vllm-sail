@@ -17,6 +17,38 @@ SCRIPT = ROOT / "scripts" / "ci" / "build_ppu_wheels.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "_ppu-build.yaml"
 
 
+def test_public_diagnostics_on_release_without_sanitizer(tmp_path, monkeypatch):
+    import yaml
+
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+    checkout = next(s for s in steps if s.get("id") == "sanitizer")
+    sanitize = next(s for s in steps if s.get("id") == "sanitize_diagnostics")
+    assert steps.index(checkout) < steps.index(sanitize)
+    assert "steps.sanitizer.outcome == 'success'" in sanitize["if"]
+    options = checkout["with"]
+    assert options["ref"] == "${{ github.sha }}"
+    assert options["persist-credentials"] is False
+    script = Path(options["sparse-checkout"])
+    assert not (tmp_path / script).exists()
+    dest = tmp_path / options["path"] / script
+    dest.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / script, dest)
+    manifest = tmp_path / "artifacts" / "build-manifest.txt"
+    manifest.parent.mkdir()
+    manifest.write_text("status=succeeded\nreuse_source=/private/donor\n")
+    subprocess.run(["bash", "-c", sanitize["run"]], cwd=tmp_path, check=True)
+    assert "status=succeeded" in manifest.read_text()
+    assert "/private/donor" not in manifest.read_text()
+    dest.unlink()
+    manifest.write_text("reuse_source=/private/donor\n")
+    failed = subprocess.run(["bash", "-c", sanitize["run"]], cwd=tmp_path)
+    assert failed.returncode != 0
+    assert not manifest.exists()
+    assert not list(tmp_path.glob("raw-build-manifest.*"))
+
+
 @pytest.fixture
 def release_workflow():
     import yaml
