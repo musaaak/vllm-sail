@@ -4,9 +4,11 @@
 
 Ports the enablement scope of upstream vLLM PR #70326 to SAIL's first
 milestone: text-only Qwen3.8-Flash-Next, TP=DP=DCP=1, PCP>=2 with expert
-parallelism, eager (``cudagraph_mode=NONE``) and native BF16 weights and
-caches. Everything else is fail-closed: the gate returns a human-readable
-reason instead of letting an untested combination run.
+parallelism, eager (``cudagraph_mode=NONE``), BF16 compute and caches.
+Offline FP8 checkpoint quantization is allowed (compute stays BF16); PLE
+cpu/disk offload is orthogonal to PCP. Everything else is fail-closed: the
+gate returns a human-readable reason instead of letting an untested
+combination run.
 
 The decision is pure so ``tests/ut`` covers it on a bare interpreter; callers
 in ``vllm_sail.patch`` extract the plain values from ``VllmConfig`` and raise.
@@ -41,6 +43,11 @@ PCP_KV_CACHE_DTYPES = ("auto", "bfloat16")
 
 #: Likewise the indexer cache stays BF16 ("auto" resolves to "bf16").
 PCP_INDEXER_KV_DTYPES = ("auto", "bf16")
+
+#: Offline weight quantization whose compute path stays BF16: PCP shards Q
+#: rows and restores BF16 hidden states, orthogonal to the FP8 GEMMs. Other
+#: schemes (MXFP4, ...) take writer paths PCP does not adapt yet.
+PCP_QUANTIZATIONS = (None, "fp8")
 
 
 def global_metadata_key(layer_name: str) -> str:
@@ -80,7 +87,6 @@ def qwen4_exp_pcp_unsupported_reason(
     multimodal: bool,
     hisparse: bool,
     dbo: bool,
-    ple_cpu_offload: bool,
 ) -> str | None:
     """Why this config cannot run Qwen4Exp PCP, or ``None`` if it can.
 
@@ -117,9 +123,9 @@ def qwen4_exp_pcp_unsupported_reason(
             "Qwen4Exp PCP requires a BF16 indexer cache, got "
             f"indexer_kv_dtype={indexer_kv_dtype!r}"
         )
-    if quantization is not None:
+    if quantization not in PCP_QUANTIZATIONS:
         return (
-            "Qwen4Exp PCP does not support online quantization, got "
+            "Qwen4Exp PCP does not support this quantization scheme, got "
             f"quantization={quantization!r}"
         )
     if speculative:
@@ -132,8 +138,6 @@ def qwen4_exp_pcp_unsupported_reason(
         return "Qwen4Exp PCP does not support HiSparse"
     if dbo:
         return "Qwen4Exp PCP does not support dual batch overlap"
-    if ple_cpu_offload:
-        return "Qwen4Exp PCP does not support PLE cpu_offload"
     return None
 
 
@@ -156,6 +160,7 @@ __all__ = [
     "PCP_GLOBAL_METADATA_SUFFIX",
     "PCP_INDEXER_KV_DTYPES",
     "PCP_KV_CACHE_DTYPES",
+    "PCP_QUANTIZATIONS",
     "PCP_REPLICATED_BACKENDS",
     "QWEN4_EXP_PCP_ARCHITECTURES",
     "fa3_pcp_reason",

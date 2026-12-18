@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from vllm.config import VllmConfig
-from vllm.config.engram import model_has_engram_layers
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata, PCPManager
@@ -39,7 +38,6 @@ def qwen4_exp_pcp_gate_reason(
     """Extract the plain policy inputs from a ``VllmConfig`` and run the gate."""
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
-    engram_config = vllm_config.engram_config
     multimodal_config = model_config.multimodal_config
     return qwen4_exp_pcp_unsupported_reason(
         architecture=model_config.architecture,
@@ -58,9 +56,6 @@ def qwen4_exp_pcp_gate_reason(
         and not getattr(multimodal_config, "language_model_only", False),
         hisparse=vllm_config.attention_config.hisparse_config is not None,
         dbo=parallel_config.use_ubatching,
-        ple_cpu_offload=engram_config is not None
-        and model_has_engram_layers(model_config)
-        and (engram_config.cpu_offload or engram_config.disk_offload),
     )
 
 

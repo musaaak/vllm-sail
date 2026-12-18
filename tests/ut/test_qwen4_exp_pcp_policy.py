@@ -38,7 +38,6 @@ _SUPPORTED = dict(
     multimodal=False,
     hisparse=False,
     dbo=False,
-    ple_cpu_offload=False,
 )
 
 
@@ -64,6 +63,13 @@ def test_bf16_main_cache_spellings_pass(kv_cache_dtype):
     )
 
 
+def test_offline_fp8_quantization_passes():
+    assert (
+        qwen4_exp_pcp_unsupported_reason(**{**_SUPPORTED, "quantization": "fp8"})
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "override,fragment",
     [
@@ -78,14 +84,13 @@ def test_bf16_main_cache_spellings_pass(kv_cache_dtype):
         ({"kv_cache_dtype": "fp8_e4m3"}, "BF16 main KV cache"),
         ({"indexer_kv_dtype": "fp8"}, "BF16 indexer cache"),
         ({"indexer_kv_dtype": "nvfp4"}, "BF16 indexer cache"),
-        ({"quantization": "fp8"}, "quantization"),
-        ({"quantization": "modelopt_fp4"}, "quantization"),
+        ({"quantization": "modelopt_fp4"}, "quantization scheme"),
+        ({"quantization": "mxfp4"}, "quantization scheme"),
         ({"speculative": True}, "speculative"),
         ({"enable_lora": True}, "LoRA"),
         ({"multimodal": True}, "text-only"),
         ({"hisparse": True}, "HiSparse"),
         ({"dbo": True}, "dual batch overlap"),
-        ({"ple_cpu_offload": True}, "cpu_offload"),
     ],
 )
 def test_unsupported_combinations_fail_closed(override, fragment):
