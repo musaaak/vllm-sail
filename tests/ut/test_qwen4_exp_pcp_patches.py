@@ -163,3 +163,100 @@ def test_pcp_qsa_prepare_reapplication_raises(installed_model_patches) -> None: 
         )
         def qsa_prepare(*args, **kwargs):
             raise AssertionError("must not install")
+
+
+@pytest.mark.requires_runtime
+def test_model_runner_check_attention_cp_compatibility_is_rebound(
+    installed_model_patches,  # noqa: F811
+) -> None:
+    """model_runner from-imports the cp_utils check at module scope and is its
+    sole caller; the PCP worker patch must rebind that captured name, or the
+    GDN/PLE exemption never reaches the call site."""
+    import importlib
+
+    from vllm_sail.patch.utils import PATCH_MARKER
+
+    mr = importlib.import_module("vllm.v1.worker.gpu.model_runner")
+    cp_utils = importlib.import_module("vllm.v1.worker.cp_utils")
+    target = "vllm.v1.worker.gpu.model_runner.check_attention_cp_compatibility"
+    fn = mr.check_attention_cp_compatibility
+    assert getattr(fn, PATCH_MARKER, {}).get(target) is not None
+    assert fn is cp_utils.check_attention_cp_compatibility
+
+
+@pytest.mark.requires_runtime
+def test_pcp_active_falls_back_to_the_pcp_group_without_ambient_config(
+    installed_model_patches,  # noqa: F811
+) -> None:
+    """warmup_kernels and the eager forward run outside set_current_vllm_config,
+    so _pcp_active must fall back to the persistent PCP group rather than the
+    absent ambient config; otherwise the fp4 wrappers misroute PCP calls to the
+    MXFP4 bodies, which reject key_positions."""
+    import importlib
+    import types
+    from unittest import mock
+
+    from vllm.distributed import parallel_state
+
+    ops = importlib.import_module("vllm.models.qwen4_exp.nvidia.ops.qsa_prepare")
+    fp4_globals = ops.qsa_prepare.__globals__
+    pcp_active = fp4_globals["_pcp_active"]
+    no_ambient = {"get_current_vllm_config_or_none": lambda: None}
+
+    group = types.SimpleNamespace(world_size=8)
+    with (
+        mock.patch.object(parallel_state, "_PCP", group),
+        mock.patch.dict(fp4_globals, no_ambient),
+    ):
+        assert pcp_active() is True
+        group.world_size = 1
+        assert pcp_active() is False
+    with (
+        mock.patch.object(parallel_state, "_PCP", None),
+        mock.patch.dict(fp4_globals, no_ambient),
+    ):
+        assert pcp_active() is False
+    # An ambient config, when present, takes precedence over the group.
+    cfg = types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(prefill_context_parallel_size=8)
+    )
+    with (
+        mock.patch.object(parallel_state, "_PCP", None),
+        mock.patch.dict(fp4_globals, {"get_current_vllm_config_or_none": lambda: cfg}),
+    ):
+        assert pcp_active() is True
+
+
+@pytest.mark.requires_runtime
+def test_fp4_qsa_prepare_strips_none_key_positions_when_pcp_off(
+    installed_model_patches,  # noqa: F811
+) -> None:
+    """The PCP-aware indexer passes key_positions=None when PCP is off, but the
+    MXFP4 prepare body predates that parameter. The fp4 wrapper must drop the
+    None sentinel before delegating (or the non-PCP TP path raises TypeError),
+    while a real PCP tensor is preserved so a misroute still fails closed."""
+    import importlib
+    from unittest import mock
+
+    ops = importlib.import_module("vllm.models.qwen4_exp.nvidia.ops.qsa_prepare")
+    wrapper = ops.qsa_prepare
+    fp4_globals = wrapper.__globals__
+    seen: dict = {}
+
+    def fake_fp4(*args, **kwargs):
+        seen.update(kwargs)
+        return "fp4"
+
+    routed = {
+        "is_ppu_15": lambda: True,
+        "_pcp_active": lambda: False,
+        "_fp4_qsa_prepare": fake_fp4,
+    }
+    with mock.patch.dict(fp4_globals, routed):
+        seen.clear()
+        assert wrapper(key_positions=None) == "fp4"
+        assert "key_positions" not in seen
+        seen.clear()
+        sentinel = object()
+        assert wrapper(key_positions=sentinel) == "fp4"
+        assert seen["key_positions"] is sentinel

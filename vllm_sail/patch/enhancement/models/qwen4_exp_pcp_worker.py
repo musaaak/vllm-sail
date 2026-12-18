@@ -102,6 +102,7 @@ def create_metadata_builders(
 
 
 _cp_utils = import_module("vllm.v1.worker.cp_utils")
+_upstream_check_attention_cp_compatibility = _cp_utils.check_attention_cp_compatibility
 
 
 def check_attention_cp_compatibility(
@@ -176,6 +177,20 @@ check_attention_cp_compatibility = patch(
     reason=_REASON,
     remove_when=_REMOVE_WHEN,
 )(bind_body(check_attention_cp_compatibility, _cp_utils))
+
+# model_runner from-imports this name (gpu/model_runner.py:104) and is
+# its sole caller; hand it the patched body too, mirroring the build_attn_metadata
+# consumer rebind below, or the GDN/PLE exemption never reaches the call site.
+if (
+    getattr(_model_runner, "check_attention_cp_compatibility", None)
+    is _upstream_check_attention_cp_compatibility
+):
+    patch(
+        "vllm.v1.worker.gpu.model_runner",
+        "check_attention_cp_compatibility",
+        reason=_REASON,
+        remove_when=_REMOVE_WHEN,
+    )(check_attention_cp_compatibility)
 
 _attn_utils = import_module("vllm.v1.worker.gpu.attn_utils")
 _upstream_build_attn_metadata = _attn_utils.build_attn_metadata

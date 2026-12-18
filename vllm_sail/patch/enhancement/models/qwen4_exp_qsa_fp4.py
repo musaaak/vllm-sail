@@ -93,10 +93,18 @@ _FP8_REJECTED = (
 # prepare patch (qwen4_exp_pcp_qsa_prepare) writes flat rows (PR #70326).
 def _pcp_active() -> bool:
     config = get_current_vllm_config_or_none()
-    return (
-        config is not None
-        and config.parallel_config.prefill_context_parallel_size > 1
-    )
+    if config is not None:
+        return config.parallel_config.prefill_context_parallel_size > 1
+    # warmup_kernels and the eager forward run outside set_current_vllm_config,
+    # so the ambient config is None there. The PCP group built at distributed
+    # init persists for the process lifetime and is the reliable ground truth;
+    # the indexer likewise caches use_pcp at construction instead of reading the
+    # ambient config at forward time. Without this fallback the fp4 wrappers
+    # misroute PCP calls to the MXFP4 bodies, which reject key_positions.
+    from vllm.distributed import parallel_state
+
+    pcp = parallel_state._PCP
+    return pcp is not None and pcp.world_size > 1
 
 
 # PPU MODIFICATION: end
@@ -203,6 +211,13 @@ def qsa_prepare(*args, **kwargs):
     if not is_ppu_15() or _pcp_active():
         # PPU MODIFICATION: end
         return _upstream_qsa_prepare(*args, **kwargs)
+    # PPU MODIFICATION: begin — the PCP-aware indexer passes key_positions=None
+    # when PCP is off; the MXFP4 prepare body predates that parameter, so drop
+    # the None sentinel. A real PCP tensor still raises here, fail-closed
+    # (PR #70326).
+    if kwargs.get("key_positions") is None:
+        kwargs.pop("key_positions", None)
+    # PPU MODIFICATION: end
     return _fp4_qsa_prepare(*args, **kwargs)
 
 
