@@ -80,15 +80,20 @@ def shardq_fa3_sparse_attention(
     num_local = counts[rank]
 
     # Forward exchange: [T, 2H, D] -> [G, T_rank, 2H, D], query and gate
-    # interleaved per source so one collective moves both.
+    # interleaved per source so one collective moves both. Every peer sends
+    # this rank its num_local rows, so the receive splits are equal even when
+    # T % replicas leaves the send counts one apart.
     qg = torch.cat([query, output_gate.view(query.shape)], dim=1)
     send = qg.index_select(0, _window_ids(peer_windows(num_tokens, replicas), device))
     recv = qg.new_empty((replicas, num_local, 2 * heads, dim))
+    # NCCL reads the uint8 splits as bytes while a dtype view keeps dim 0 in
+    # rows, so both buffers go flat: splits are row counts times row bytes.
+    row_bytes = 2 * heads * dim * qg.element_size()
     dist.all_to_all_single(
-        recv.view(torch.uint8),
-        send.view(torch.uint8),
-        output_split_sizes=[num_local] * replicas,
-        input_split_sizes=counts,
+        recv.view(torch.uint8).reshape(-1),
+        send.view(torch.uint8).reshape(-1),
+        output_split_sizes=[num_local * row_bytes] * replicas,
+        input_split_sizes=[c * row_bytes for c in counts],
         group=group,
     )
     qg_local = recv.view(replicas, num_local, 2, heads, dim)
@@ -120,10 +125,11 @@ def shardq_fa3_sparse_attention(
     # rows each source owns.
     send_out = torch.stack(out_local.chunk(replicas, dim=1))
     recv_out = output.new_empty((num_tokens, heads, head_size))
+    out_row_bytes = heads * head_size * output.element_size()
     dist.all_to_all_single(
-        recv_out.view(torch.uint8),
-        send_out.view(torch.uint8),
-        output_split_sizes=counts,
+        recv_out.view(torch.uint8).reshape(-1),
+        send_out.view(torch.uint8).reshape(-1),
+        output_split_sizes=[c * out_row_bytes for c in counts],
         input_split_sizes=None,
         group=group,
     )

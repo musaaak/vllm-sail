@@ -184,6 +184,17 @@ def impl_init(
     index_group=None,
 ) -> None:
     _impl_init(self, num_heads, head_size, scale, num_kv_heads, kv_cache_dtype, index_group=index_group)
+    # Imported lazily: the shardq patch imports this module at its own module
+    # scope, so a top-level import here would cycle. Init runs under the vllm
+    # config context; the attention wrapper's first forwards (warmup, serving)
+    # do not, so the ShardQ gate learns the replication factor here.
+    from vllm.distributed.parallel_state import get_tp_group
+
+    from vllm_sail.patch.enhancement.models.qwen4_exp_qsa_shardq import (
+        record_kv_head_replicas,
+    )
+
+    record_kv_head_replicas(get_tp_group().world_size)
     if index_group is not None:
         self._sail_qsa_fa3 = resolve_qsa_fa3_kernel(envs.VLLM_SAIL_QSA_KERNEL, cuda_reason="HiSparse index groups require upstream QSA")
         return

@@ -157,23 +157,47 @@ _fa3_inner = _fa3_dispatch.qsa_fa3_sparse_attention
 
 _KV_REPLICAS_CACHE: dict[int, int] = {}
 _KV_GROUPS: dict[tuple[int, int], object] = {}
+_ATTN_GATE_LOGGED: set[str] = set()
+
+
+def _attn_gate_log(reason: str) -> None:
+    if reason not in _ATTN_GATE_LOGGED:
+        _ATTN_GATE_LOGGED.add(reason)
+        attn_logger.info("QSA attention ShardQ stays off: %s.", reason)
+
+
+def record_kv_head_replicas(tp_world: int) -> None:
+    """Record the KV-head replication factor while the config context is live.
+
+    ``Qwen4ExpQSAImpl.__init__`` runs under ``set_current_vllm_config`` during
+    load, but the first attention forwards (kernel warmup, then serving) run
+    outside it, so the wrapper cannot derive the factor when it needs it.
+    The impl's own ``num_kv_heads`` is per-rank and cannot tell replication
+    from sharding, so the total comes from the model config.
+    """
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return
+    total = getattr(
+        vllm_config.model_config.hf_text_config, "num_key_value_heads", 0
+    )
+    if total > 0 and tp_world % total == 0:
+        _KV_REPLICAS_CACHE[tp_world] = tp_world // total
 
 
 def _kv_head_replicas(tp_world: int) -> int:
-    """TP ranks sharing one KV head; 1 (no sharding) when it cannot be told."""
+    """TP ranks sharing one KV head; 1 (no sharding) when it cannot be told.
+
+    Normally recorded at impl init (see :func:`record_kv_head_replicas`). The
+    retry here covers a lookup before any impl was built; a None config
+    context must not be cached, since warmup and serving forwards run outside
+    it.
+    """
     cached = _KV_REPLICAS_CACHE.get(tp_world)
     if cached is not None:
         return cached
-    replicas = 1
-    vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is not None:
-        total = getattr(
-            vllm_config.model_config.hf_text_config, "num_key_value_heads", 0
-        )
-        if total > 0 and tp_world % total == 0:
-            replicas = tp_world // total
-    _KV_REPLICAS_CACHE[tp_world] = replicas
-    return replicas
+    record_kv_head_replicas(tp_world)
+    return _KV_REPLICAS_CACHE.get(tp_world, 1)
 
 
 def _kv_head_group(tp, replicas: int):
@@ -240,9 +264,11 @@ def qsa_fa3_sparse_attention(
             pp_world=get_pp_group().world_size,
             capturing=torch.cuda.is_current_stream_capturing(),
         )
-        if reason is None and qsa_fa3_shape_reason(
-            head_size, replicas * query.shape[1], kv_cache.shape[1]
-        ) is None:
+        if reason is None:
+            reason = qsa_fa3_shape_reason(
+                head_size, replicas * query.shape[1], kv_cache.shape[1]
+            )
+        if reason is None:
             attn_logger.info_once(
                 "Sharding QSA attention tokens over KV-head groups of %d "
                 "(TP%d, >= %d query rows).",
@@ -269,6 +295,7 @@ def qsa_fa3_sparse_attention(
                 group=_kv_head_group(tp, replicas),
             )
             return
+        _attn_gate_log(reason)
     _fa3_inner(
         query,
         kv_cache,
