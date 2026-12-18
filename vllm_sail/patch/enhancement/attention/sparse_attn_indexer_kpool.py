@@ -42,7 +42,7 @@ except ImportError as exc:  # older transformers: the glm5next family is unavail
 
     init_logger(__name__).warning(
         "Skipping the glm5next kpool sparse-attention patches: the upstream "
-        "model cannot be imported (%s). Install transformers>=5.16.1,<5.20.0 "
+        "model cannot be imported (%s). Install transformers>=5.18.0,<5.28.0 "
         "to enable them.",
         exc,
     )

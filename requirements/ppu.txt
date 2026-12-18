@@ -9,10 +9,8 @@
 apache-tvm-ffi==0.1.9
 fastsafetensors>=0.3.2
 tokenspeed-mla==0.1.2
-# The upstream glm5next model imports Glm5NextTextConfig, which older
-# transformers releases do not ship; the plugin loads that model at install().
-# Range matches the vLLM 0.32 pin and the validated PPU runtime (5.16.1).
-transformers>=5.16.1,<5.20.0
+# Match vLLM 0.36 requirements/common.txt, including the release lock.
+transformers>=5.18.0,<5.28.0
 # SAIL DeepGEMM wheel from the PPU package index.
 deep_gemm==1.1.0+v1.1.0.ppu2.2.1
 # SAIL DeepSelect wheel from the PPU package index.

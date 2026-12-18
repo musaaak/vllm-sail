@@ -79,7 +79,7 @@ except ImportError as exc:  # older transformers: the glm5next family is unavail
     _unavailable = True
     logger.warning(
         "Skipping the glm5next indexer query-quantisation patch: the upstream "
-        "model cannot be imported (%s). Install transformers>=5.16.1,<5.20.0 "
+        "model cannot be imported (%s). Install transformers>=5.18.0,<5.28.0 "
         "to enable it.",
         exc,
     )
