@@ -1396,13 +1396,17 @@ def should_use_deepgemm_for_fp8_linear(
     return supports_deep_gemm and output_dtype == torch.bfloat16 and supports_shape
 
 
+# Resolve worker-local device capabilities outside the traced tensor graph.
+# Dynamo otherwise inlines the cached NVML query into fullgraph compilation.
 @functools.cache
+@torch.compiler.assume_constant_result
 def is_ppu_15() -> bool:
     """Return `True` on PPU 1.5 (890p), which reports capability (8, 9)."""
     return current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
 
 
 @functools.cache
+@torch.compiler.assume_constant_result
 def is_ppu_17() -> bool:
     """Return `True` on PPU 1.7 (V900), which reports capability (9, 0).
 
@@ -1450,6 +1454,7 @@ def bf16_dense_deepgemm_enabled() -> bool:
     return True
 
 
+@torch.compiler.assume_constant_result
 def bf16_dense_deepgemm_available() -> bool:
     """Platform + API half of the BF16 dense DeepGEMM gate."""
     if not bf16_dense_deepgemm_enabled():
