@@ -718,8 +718,14 @@ def mxfp4_scales_to_ppu17_packed(
     )
     if not callable(transform):
         return _missing()
-    sf = _mxfp4_e8m0_scales_to_fp32(scales.contiguous().view(torch.uint8))
     num_groups, n, k_packed = weight.shape
+    # Each uint16 pair holds two E8M0 bytes. With an odd number of K
+    # groups, the last high byte is padding, not another scale.
+    raw = scales.contiguous().view(torch.uint8)
+    groups = (k_packed * 2 + 31) // 32
+    if scales.dtype == torch.uint16 and groups % 2 and raw.shape[-1] == groups + 1:
+        raw = raw[..., :groups].contiguous()
+    sf = _mxfp4_e8m0_scales_to_fp32(raw)
     return transform(sf, n, k_packed * 2, (1, 32), num_groups=num_groups)
 
 

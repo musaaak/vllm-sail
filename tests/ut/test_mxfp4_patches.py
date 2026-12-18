@@ -809,3 +809,43 @@ def test_replacements_accept_upstream_keywords(
     assert_accepts_upstream_keywords(
         local, local_name, upstream_source_root, upstream, upstream_name
     )
+
+
+@pytest.mark.parametrize(
+    "k,columns,expected",
+    [(256, 8, 8), (288, 10, 9), (384, 12, 12), (288, 12, 12)],
+)
+def test_ppu17_strips_only_the_unpaired_scale_byte(k, columns, expected):
+    class Raw:
+        dtype = "uint16"
+
+        def __init__(self, size):
+            self.shape = (4, 5120, size)
+
+        def contiguous(self):
+            return self
+
+        def view(self, dtype):
+            assert dtype == "uint8"
+            return self
+
+        def __getitem__(self, key):
+            assert key[0] is Ellipsis
+            return Raw(key[1].stop)
+
+    def transform(sf, n, logical_k, recipe, *, num_groups):
+        assert (n, logical_k, recipe, num_groups) == (5120, k, (1, 32), 4)
+        return sf.shape[-1]
+
+    dg = SimpleNamespace(transform_sf_into_required_layout=transform)
+    pack = function(
+        "vllm_sail/utils/deep_gemm.py",
+        "mxfp4_scales_to_ppu17_packed",
+        {
+            "_lazy_init": lambda: None,
+            "importlib": SimpleNamespace(import_module=lambda _: dg),
+            "torch": SimpleNamespace(uint8="uint8", uint16="uint16"),
+            "_mxfp4_e8m0_scales_to_fp32": lambda raw: raw,
+        },
+    )
+    assert pack(Raw(columns), SimpleNamespace(shape=(4, 5120, k // 2))) == expected
