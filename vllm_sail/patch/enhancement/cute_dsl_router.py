@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import importlib
 
+import torch
+from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -37,6 +39,24 @@ _META = dict(
 )
 
 logger = init_logger(__name__)
+
+_original_fp32_router_gemm = ops.fp32_router_gemm
+
+
+@patch(
+    "vllm._custom_ops",
+    "fp32_router_gemm",
+    reason="The small-batch FP32 router native kernel has no PPU implementation.",
+    affected_versions=">=0.33.0,<0.34.0",
+    remove_when="The upstream router dispatch checks PPU kernel support.",
+)
+def fp32_router_gemm(hidden_states: torch.Tensor, router_weight: torch.Tensor):
+    # PPU MODIFICATION: begin
+    if current_platform.is_ppu():
+        return torch.nn.functional.linear(hidden_states.float(), router_weight)
+    return _original_fp32_router_gemm(hidden_states, router_weight)
+    # PPU MODIFICATION: end
+
 
 _TARGETS = (
     ("vllm.model_executor.kernels.linear.cute_dsl.ll_bf16", "ll_bf16_gemm"),
