@@ -1,13 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the installed V4.1 indexer patch with strict upstream doubles."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
 
 from tests.support.modules import load_patch
 from tests.support.source import function
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize(
+    "ppu,block,sizes,expected",
+    [
+        (True, 128, [64], 64),
+        (False, 128, [64], 128),
+        (True, 64, [64], 64),
+        (True, 128, [128], 128),
+        (True, 128, [64, 128], 128),
+    ],
+)
+def test_flashmla_kernel_pages(ppu, block, sizes, expected, ratio):
+    @dataclass(frozen=True)
+    class Spec:
+        block_size: int
+        tokens_per_state: int
+        page_size_padded: int | None = 65536
+
+    select = function(
+        "vllm_sail/models/deepseek_v41/flashmla.py",
+        "_kernel_page_spec",
+        {"current_platform": SimpleNamespace(is_ppu=lambda: ppu), "replace": replace},
+    )
+    backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda spec: sizes)
+    assert select(None, backend) is None
+    spec = Spec(block, ratio)
+    result = select(spec, backend)
+    assert result == Spec(expected, ratio, None if expected != block else 65536)
+    if block == expected:
+        assert result is spec
 
 
 @pytest.mark.parametrize("ppu", [True, False])

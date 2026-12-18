@@ -381,7 +381,13 @@ def test_v41_projection_preserves_weights_and_uses_bf16_helper(
         o_lora_rank=1024,
     )
     o, pos = object(), object()
-    attn._o_proj(o, pos)
+
+    class PaddedOutput:
+        def __getitem__(self, slices):
+            assert slices == (slice(None), slice(None, 16))
+            return o
+
+    attn._o_proj(PaddedOutput(), pos)
     args, kwargs = calls.pop()
     assert args[:2] == (o, pos) and args[3].weight is bf16 and args[4] is attn.wo_b
     assert kwargs["heads_per_group"] == 8 and kwargs["einsum_recipe"] == (
@@ -458,7 +464,10 @@ def test_v41_projection_dispatches_by_quantization(
     )
     modules(
         "vllm.platforms",
-        current_platform=SimpleNamespace(is_ppu=lambda: ppu),
+        current_platform=SimpleNamespace(
+            is_ppu=lambda: ppu,
+            is_device_capability_family=lambda family: capability[0] * 10 == family,
+        ),
     )
     modules(
         "vllm.model_executor.layers.quantization.utils.mxfp8_utils",
@@ -466,7 +475,10 @@ def test_v41_projection_dispatches_by_quantization(
     )
     modules(
         "vllm.models.deepseek_v4.nvidia.ops.o_proj",
-        deep_gemm_fp8_o_proj=lambda *args, **kwargs: "bf16",
+        deep_gemm_fp8_o_proj=lambda *args, **kwargs: calls.append(
+            ("bf16", args, kwargs)
+        )
+        or "bf16",
     )
     modules("vllm_sail.models.deepseek_v4.ops.o_proj", deep_gemm_int8_o_proj=int8)
     modules("vllm_sail.models.deepseek_v4.flashmla", DeepseekV4FlashMLAAttention=PPUV4)
@@ -506,6 +518,8 @@ def test_v41_projection_dispatches_by_quantization(
         else "upstream"
     )
     assert attn._o_proj(Output(), object()) == expected
+    if ppu:
+        assert calls[-1][1][0] == "actual_heads"
     if expected == "int8":
         _, args, kw = calls[-1]
         assert (
@@ -515,9 +529,12 @@ def test_v41_projection_dispatches_by_quantization(
         )
         assert kw["einsum_recipe"] == (1, 1, 128)
         assert kw["heads_per_group"] == num_heads // attn.n_local_groups
-    # PPU always uses the PPU V4 padding; the INT8 projection slices actual heads.
-    expected_heads = num_heads + 128 if ppu else 64
+    use_upstream = not ppu or capability == (9, 0)
+    expected_heads = 64 if use_upstream else num_heads + 128
     assert cls.get_padded_num_q_heads(num_heads) == expected_heads
+    if ppu:
+        attn.padded_heads = expected_heads
+        assert attn._get_prefill_num_heads() == expected_heads
     backend = module.PPUDeepseekV41FlashMLABackend
     for major, minor in ((8, 0), (8, 9), (9, 0), (10, 0)):
         assert backend.supports_compute_capability(
