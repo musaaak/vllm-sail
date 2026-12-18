@@ -41,6 +41,7 @@ def test_sizing_matches_scheduler_and_still_fills_token_budget(
         ),
         kv_connector=NS(set_disabled=lambda disabled: None),
         extensible_kv_cache=None,
+        block_tables=NS(redirect_writes_to_null_block=False),
         adaptive_verification=None,
         rejection_sampler=None,
     )
