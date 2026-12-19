@@ -62,6 +62,23 @@ def select_weight_format(quant_config, prefix, num_experts):
                     raise ValueError(
                         f"{name}: MegaMoE requires quantized MXFP4 experts."
                     )
+        if ignored:
+            for name in (
+                prefix,
+                f"{prefix}.routed_experts",
+                f"{prefix}.w13_weight",
+                f"{prefix}.w2_weight",
+                f"{prefix}.routed_experts.w13_weight",
+                f"{prefix}.routed_experts.w2_weight",
+            ):
+                if is_layer_skipped(
+                    prefix=name,
+                    ignored_layers=ignored,
+                    fused_mapping=quant_config.packed_modules_mapping,
+                ):
+                    raise ValueError(
+                        f"{name}: MegaMoE requires quantized MXFP4 experts."
+                    )
         return MEGA_MOE_MXFP4
     raise ValueError("GLM PPU MegaMoE requires channelwise W8A8 or MXFP4 weights.")
 

@@ -131,6 +131,52 @@ def test_select_mxfp4_checks_every_native_projection(select, modules, ignored):
     )
 
 
+def upstream_is_layer_skipped(*, prefix, ignored_layers, fused_mapping):
+    return any(
+        prefix == layer or prefix.startswith(f"{layer}.") for layer in ignored_layers
+    )
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        "model.layers.2.mlp.experts",
+        "model.layers.2.mlp.experts.routed_experts",
+        "model.layers.2.mlp.experts.w13_weight",
+        "model.layers.2.mlp.experts.w2_weight",
+        "model.layers.2.mlp.experts.routed_experts.w13_weight",
+        "model.layers.2.mlp.experts.routed_experts.w2_weight",
+        "model.layers.2.mlp.experts.1.gate_proj",
+    ],
+)
+def test_select_mxfp4_rejects_ignored_bank_or_projection(select, modules, ignored):
+    modules(
+        "vllm.model_executor.layers.quantization.utils.quant_utils",
+        is_layer_skipped=upstream_is_layer_skipped,
+    )
+    config = SimpleNamespace(
+        get_name=lambda: "mxfp4",
+        ignored_layers=[ignored],
+        packed_modules_mapping={"gate_up_proj": ["gate_proj", "up_proj"]},
+    )
+    with pytest.raises(ValueError, match=ignored):
+        select(config, "model.layers.2.mlp.experts", 3)
+
+
+@pytest.mark.parametrize("ignored", [[], ["model.layers.99.mlp.experts"]])
+def test_select_mxfp4_accepts_fully_quantized_bank(select, modules, ignored):
+    modules(
+        "vllm.model_executor.layers.quantization.utils.quant_utils",
+        is_layer_skipped=upstream_is_layer_skipped,
+    )
+    config = SimpleNamespace(
+        get_name=lambda: "mxfp4",
+        ignored_layers=ignored,
+        packed_modules_mapping={"gate_up_proj": ["gate_proj", "up_proj"]},
+    )
+    assert select(config, "model.layers.2.mlp.experts", 3) == MXFP4
+
+
 @pytest.mark.parametrize("config", [None, SimpleNamespace(get_name=lambda: "fp8")])
 def test_select_rejects_unsupported_quantization(select, config):
     with pytest.raises(ValueError, match="channelwise W8A8 or MXFP4"):
