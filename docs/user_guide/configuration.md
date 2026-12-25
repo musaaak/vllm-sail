@@ -56,19 +56,26 @@ input quantization is controlled separately by `VLLM_SAIL_USE_TRITON_INT8_QUANT`
 Asymmetric INT8 activation quantization still requires the unsupported CUTLASS
 zero-point path.
 
-On PPU, GDN decode `auto` prefers PLA when the legacy `VLLM_SAIL_USE_PLA`
-switch permits it and the model uses supported head dimensions and FP32 SSM
-state. Otherwise it tries the registered native fused kernel, then Triton.
+On PPU, GDN decode `auto` prefers PLA when `VLLM_SAIL_USE_PLA` permits it
+and the model meets the requirements below. Otherwise it tries the registered
+native fused kernel, then Triton.
 An explicit `pla`, `cuda` or `triton` choice overrides that legacy switch for
 GDN decode only. Prefill and KDA retain their existing selection.
 
-PLA decode requires `--mamba-ssm-cache-dtype float32` and K=V=128; the resolver
-does not change an existing cache dtype. Missing dependencies or unsupported
-static configurations fail early for explicit choices. Native `cuda` requires
-a real CUDA dispatch implementation, not just an operation schema or an
-unsupported-op stub. Its fused MTP kernel applies only to eligible batches;
-other batches use the existing Triton path. The new HGGC port still requires
-native build and device correctness verification before deployment.
+GDN PLA decode requires Q, K and V to share an FP16 or BF16 dtype, an FP32
+or BF16 SSM state pool, and K=V=128. The PLA kernels accumulate in FP32 and
+round on state write-back. BF16 state was verified with PLA >= 1.1.0 on
+Zhenwu M890. KDA PLA decode still requires `--mamba-ssm-cache-dtype float32`.
+The resolver preserves the configured cache dtype. Direct GDN decode calls
+with FP32 activations fall back to Triton. Explicit backend choices fail at
+initialization for missing dependencies or unsupported static configurations,
+including `pla` with an FP32 model.
+
+Native `cuda` requires a real CUDA dispatch implementation. A schema or an
+unsupported-op stub is insufficient. Its fused MTP kernel applies only to
+eligible batches. Other batches use the existing Triton path. The new HGGC
+port still requires native build and device correctness verification before
+deployment.
 
 On PPU, Qwen4Exp QSA (query-sparse attention) `auto` selects FA3's QSA kernel
 when every gate passes and otherwise keeps the upstream Triton kernel, logging
@@ -459,7 +466,35 @@ PR #59 or later and a DeepGEMM-for-sail build with channelwise FP8 einsum.
 
 ### MegaMoE
 
-On Zhenwu M890, select MegaMoE with expert parallelism:
+On Zhenwu-810E, DeepSeek V4 and V4.1 INT8 MegaMoE can use vLLM EPLB.
+For a compatible channelwise INT8 checkpoint, an example with eight
+redundant experts is
+
+```bash
+vllm serve /path/to/deepseek-int8 --tensor-parallel-size 8 \
+  --enable-expert-parallel --moe-backend deep_gemm_mega_moe \
+  --enable-eplb --eplb-config '{"num_redundant_experts":8}'
+```
+
+The routed expert count plus redundant experts must be divisible by the EP
+size, with at most 128 physical experts per rank. Load-time processing
+interleaves INT8 gate/up weights and their FP32 scales once. EPLB moves
+both projections and both scale tensors together in this layout. Restart
+the server to load a new checkpoint. Step5 INT8 still requires EPLB off.
+
+For INT8 MegaMoE with TP=PCP=1 and DBO disabled, set
+`VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB` to a positive per-workspace
+memory ceiling. Keep `VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE` at zero.
+At warmup each EP group uses the lower of this ceiling and half the least
+free device memory. The DeepGEMM layout API determines the aligned row
+capacity. Reserve space separately for model activations and the KV cache.
+All forwards share the same allocation for a given group and geometry.
+Eager execution splits oversized steps into synchronized rounds using the
+largest scheduled row count across ranks. Graph capture requires enough
+space for a full step. Leaving both variables unset retains the normal
+scheduler-sized allocation.
+
+On Zhenwu-M890, use the following command to enable expert parallelism with MegaMoE.
 
 ```bash
 vllm serve /path/to/deepseek-v41 \

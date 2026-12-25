@@ -116,9 +116,24 @@ def _parse_sample_kv_transfer_config(raw: str) -> dict:
     return parsed
 
 
-def _sample_vllm_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vllm serve")
-    parser.add_argument("model_tag")
+def _sample_vllm_parser(*, forward: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vllm bench forward" if forward else "vllm serve"
+    )
+    if forward:
+        parser.add_argument("--model", required=True)
+        parser.add_argument("--case", action="append", required=True)
+        parser.add_argument("--routing", choices=["zipf"])
+        parser.add_argument("--kv-len-jitter", type=int)
+        parser.add_argument("--iters", type=int)
+        parser.add_argument("--samples", type=int)
+        parser.add_argument("--exclude-sampler", action="store_true")
+        parser.add_argument("--exclude-drafter", action="store_true")
+        parser.add_argument("--language-model-only", action="store_true")
+        parser.add_argument("--enable-eplb", action=argparse.BooleanOptionalAction)
+        parser.add_argument("--output-json", required=True)
+    else:
+        parser.add_argument("model_tag")
     parser.add_argument("--served-model-name")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
@@ -299,13 +314,18 @@ def _assert_default_model_flags(recipe, resolved):
     ]
 
 
-def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
+def test_checked_in_recipes_and_policies_validate_cleanly(monkeypatch) -> None:
     files = _yaml_files()
     assert files
     full_report = ppu_recipe.validate_paths(files, vllm_parser_mode="skip")
     assert len(full_report["validated_files"]) == len(files)
     assert full_report["checked_combinations"] >= 35
-    # The CPU stub covers the pilot flags. The runtime parser validates new recipes.
+    # These models exercise both serve and bench forward on CPU-only hosts.
+    monkeypatch.setattr(
+        ppu_recipe,
+        "_build_vllm_forward_parser",
+        lambda: _sample_vllm_parser(forward=True),
+    )
     report = ppu_recipe.validate_paths(
         [
             RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
@@ -1977,6 +1997,72 @@ def test_fast_sanity_stream_policy_checks_token_budget(value) -> None:
     policy["tiers"]["fast_sanity"]["probe"]["stream"] = value
     with pytest.raises(ppu_recipe.ValidationError, match=r"fast_sanity\.probe\.stream"):
         ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+@pytest.mark.parametrize("value", [False, 0, 65537, "8192"])
+def test_fast_sanity_checks_long_prefill_budget(value):
+    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    policy["tiers"]["fast_sanity"]["probe"]["long_prefill_tokens"] = value
+    with pytest.raises(ppu_recipe.ValidationError, match="long_prefill_tokens"):
+        ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+@pytest.mark.parametrize("model", ["GLM-5.3", "GLM-5.3-Flash"])
+def test_glm_fast_sanity_runs_short_then_long_on_same_server(
+    tmp_path, monkeypatch, model
+):
+    calls = []
+
+    def respond(req, timeout):
+        calls.append((req.selector, json.loads(req.data)))
+        if req.selector == "/v1/chat/completions":
+            result = {"choices": [{"message": {"content": "42"}}]}
+        else:
+            result = {
+                "choices": [{"token_ids": [0], "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 8192, "completion_tokens": 1},
+            }
+        return BytesIO(json.dumps(result).encode())
+
+    monkeypatch.setattr(ppu_recipe_runner, "urlopen", respond)
+    monkeypatch.setattr(ppu_recipe_runner, "_launch_resolved_server", Mock())
+    monkeypatch.setattr(ppu_recipe_runner, "_wait_server_ready", Mock(return_value=1.0))
+    monkeypatch.setattr(ppu_recipe_runner, "_stop_server", Mock())
+    result = ppu_recipe_runner.run_fast_sanity(
+        recipe_path=RECIPES_DIR / "zai-org" / f"{model}.yaml",
+        policy_path=POLICY_DIR / "models" / f"{model.lower()}.yaml",
+        results_dir=tmp_path,
+        parser_mode="skip",
+        layer_mode="full",
+    )
+    assert result["status"] == "pass"
+    assert [url for url, _ in calls] == ["/v1/chat/completions", "/v1/completions"]
+    body = calls[1][1]
+    assert body["model"] == calls[0][1]["model"]
+    assert len(body["prompt"]) == 8192
+    assert all(type(t) is int for t in body["prompt"])
+    assert body["max_tokens"] == 1 and body["return_token_ids"]
+    assert result["attempts"][0]["long_prefill"]["prompt_tokens"] == 8192
+
+
+@pytest.mark.parametrize(
+    "tokens,ids,reason",
+    [(2048, [1], "length"), (8192, [], "length"), (8192, [1], "error")],
+)
+def test_long_prefill_rejects_incomplete_results(monkeypatch, tokens, ids, reason):
+    response = {
+        "choices": [{"token_ids": ids, "finish_reason": reason}],
+        "usage": {"prompt_tokens": tokens, "completion_tokens": 1},
+    }
+    monkeypatch.setattr(
+        ppu_recipe_runner,
+        "urlopen",
+        lambda *a, **kw: BytesIO(json.dumps(response).encode()),
+    )
+    with pytest.raises(RuntimeError, match="long prefill"):
+        ppu_recipe_runner._send_long_prefill_probe(
+            port=9985, served_name="test", tokens=8192
+        )
 
 
 def _stream_event(delta, finish=None):

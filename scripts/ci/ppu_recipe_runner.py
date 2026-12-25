@@ -306,6 +306,48 @@ def _send_chat_probe(
     }
 
 
+def _send_long_prefill_probe(
+    *, port: int, served_name: str, tokens: int
+) -> dict[str, Any]:
+    """Send an exact-length prompt, independent of tokenizer and chat templates."""
+    body = {
+        "model": served_name,
+        "prompt": [32 + i % 90 for i in range(tokens)],
+        "add_special_tokens": False,
+        "max_tokens": 1,
+        "temperature": 0.0,
+        "ignore_eos": True,
+        "return_token_ids": True,
+    }
+    req = Request(
+        f"http://127.0.0.1:{port}/v1/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    start = time.monotonic()
+    with urlopen(req, timeout=180) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    usage = raw.get("usage") or {}
+    choices = raw.get("choices") or []
+    if (
+        usage.get("prompt_tokens") != tokens
+        or usage.get("completion_tokens") != 1
+        or len(choices) != 1
+        or len(choices[0].get("token_ids") or []) != 1
+        or choices[0].get("finish_reason") != "length"
+    ):
+        raise RuntimeError(
+            f"long prefill expected {tokens} input tokens and one generated token"
+        )
+    return {
+        "status": "pass",
+        "elapsed_s": round(time.monotonic() - start, 3),
+        "prompt_tokens": tokens,
+        "completion_tokens": 1,
+    }
+
+
 class _StreamProbeError(RuntimeError):
     """Carry an allowlisted failure code without response or exception text."""
 
@@ -807,6 +849,13 @@ def _attempt_fast_sanity_once(
                 "ppu_count": resolved["ppu_count"],
                 "probe": probe_res,
             }
+            if "long_prefill_tokens" in probe:
+                attempt["long_prefill"] = _send_long_prefill_probe(
+                    port=port,
+                    served_name=base_name,
+                    tokens=probe["long_prefill_tokens"],
+                )
+                attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
             if "stream" in probe:
                 _record_phase("stream_probe")
                 t_stream = time.monotonic()

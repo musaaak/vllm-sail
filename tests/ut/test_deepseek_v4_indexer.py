@@ -55,7 +55,10 @@ def installed(monkeypatch, patch_utils_module):
     # The MoE init patch resolves its target class at import time.
     class DeepseekV4MoE:
         def __init__(self, config):
+            from vllm_sail.utils.deep_gemm_mega import resolve_expert_dtype
+
             self.expert_dtype = config.model_config.hf_config.expert_dtype
+            self.sail_expert_dtype = resolve_expert_dtype(config)
 
     module(
         f"{BASE}.nvidia.model",
@@ -154,6 +157,8 @@ def installed(monkeypatch, patch_utils_module):
 def test_moe_init_only_applies_mega_moe_settings_for_selected_backend(
     installed, monkeypatch, backend, expert_dtype
 ):
+    from vllm_sail.utils.deep_gemm_mega import resolve_expert_dtype
+
     _, modules, _, _ = installed
     monkeypatch.setenv("VLLM_SAIL_MEGA_MOE_MMA_TYPE", "int8xint8")
     hf_config = types.SimpleNamespace(expert_dtype=expert_dtype)
@@ -169,7 +174,10 @@ def test_moe_init_only_applies_mega_moe_settings_for_selected_backend(
     assert moe.expert_dtype == (
         "fp4" if backend == "deep_gemm_mega_moe" else expert_dtype
     )
+    assert moe.sail_expert_dtype == expert_dtype
     assert hf_config.expert_dtype == expert_dtype
+    hf_config.expert_dtype = "fp4"
+    assert resolve_expert_dtype(config) == "fp4"
 
 
 def test_moe_constructor_patch_is_defined_once():

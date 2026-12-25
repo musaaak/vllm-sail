@@ -42,6 +42,7 @@ from vllm_sail.patch.enhancement.attention import (
     mhc_tilelang,  # noqa: F401
     mhc_delayed,  # noqa: F401
     mla_attention,  # noqa: F401
+    glm_shardq,  # noqa: F401
     mla_indexer,  # noqa: F401
     indexer_logits_config,  # noqa: F401 (uses the selected PPU cache format)
     indexer_topk,  # noqa: F401

@@ -515,6 +515,10 @@ def test_v41_selector_preserves_cuda_and_other_backends(modules):
     modules(
         "vllm.models.deepseek_v41.nvidia.flashmla", DeepseekV4FlashMLAAttention=upstream
     )
+    modules(
+        "vllm.models.deepseek_v41.common.engram",
+        Engram=type("Engram", (), {"forward": lambda self, *args: None}),
+    )
     modules("vllm_sail.models.deepseek_v41.flashmla", DeepseekV41FlashMLAAttention=ppu)
     # PR#229 selector lazily imports the mega-attn classes and calls fused_gate;
     # stub both so the fused path stays closed and the baseline fallback holds.
@@ -602,6 +606,8 @@ def test_v41_projection_preserves_weights_and_uses_bf16_helper(
             is_ppu=lambda: True, is_device_capability=lambda cap: False
         ),
     )
+    modules("vllm.forward_context", get_forward_context=lambda: None)
+    modules("vllm.logger", init_logger=lambda name: SimpleNamespace())
     module = load_patch("vllm_sail/models/deepseek_v41/flashmla.py")
     attn = module.DeepseekV41FlashMLAAttention()
     attn.__dict__.update(
@@ -698,6 +704,8 @@ def test_v41_projection_dispatches_by_quantization(
         "vllm.models.deepseek_v41.nvidia.flashmla", DeepseekV4FlashMLAAttention=Upstream
     )
     modules("vllm.models.deepseek_v41.sparse_mla", DeepseekV4FlashMLABackend=Backend)
+    modules("vllm.forward_context", get_forward_context=lambda: None)
+    modules("vllm.logger", init_logger=lambda name: SimpleNamespace())
     module = load_patch("vllm_sail/models/deepseek_v41/flashmla.py")
     cls = module.DeepseekV41FlashMLAAttention
     attn = cls()

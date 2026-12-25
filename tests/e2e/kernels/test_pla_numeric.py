@@ -53,10 +53,6 @@ from vllm.platforms import current_platform  # noqa: E402
 if not current_platform.is_ppu():
     pytest.skip("requires a PPU platform (is_ppu() is False)", allow_module_level=True)
 
-from tests.e2e.gdn._tolerances import (  # noqa: E402
-    get_default_atol,
-    get_default_rtol,
-)
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (  # noqa: E402
     ChunkGatedDeltaRule,
     _pla_prefill_supported,
@@ -67,6 +63,10 @@ from vllm.third_party.flash_linear_attention.ops import (  # noqa: E402
     fused_sigmoid_gating_delta_rule_update,
 )
 
+from tests.e2e.gdn._tolerances import (  # noqa: E402
+    get_default_atol,
+    get_default_rtol,
+)
 from tests.e2e.kernels import _reference as ref  # noqa: E402
 from vllm_sail.attention import pla_decode, pla_kda, pla_prefill  # noqa: E402
 
@@ -571,7 +571,7 @@ def test_gdn_decode_cuda_triton_parity(
         pytest.param(128, torch.float32, torch.int32, True, id="eligible"),
         pytest.param(64, torch.float32, torch.int32, False, id="head-dim-64"),
         pytest.param(256, torch.float32, torch.int32, False, id="head-dim-256"),
-        pytest.param(128, torch.bfloat16, torch.int32, False, id="bf16-state-pool"),
+        pytest.param(128, torch.bfloat16, torch.int32, True, id="bf16-state-pool"),
         pytest.param(128, torch.float32, torch.int64, False, id="int64-indices"),
     ],
 )
@@ -585,7 +585,7 @@ def test_gdn_decode_dispatch_gating(
     """A spy on the PLA handle proves which kernel the wrapper dispatched to.
 
     This is the real-machine counterpart of the capability matrix: the CUDA
-    fast path requires an fp32 state pool, int32 slot indices and
+    fast path accepts an fp32 or bf16 state pool, int32 slot indices and
     ``K == V == 128``; anything else must reach the Triton kernel.
     """
     real = pla_decode.get_sail_cuda_pla_k_last()

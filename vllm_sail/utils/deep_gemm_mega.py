@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+from contextvars import ContextVar
 from typing import NamedTuple
 
 
@@ -114,6 +115,25 @@ _DEVICE_NAMES = {
 }
 
 
+# The upstream DeepSeek constructor temporarily sees FP4 to pass its native
+# backend check. Keep the actual expert format visible to nested SAIL layers.
+int8_mega_moe_config: ContextVar[object | None] = ContextVar(
+    "int8_mega_moe_config", default=None
+)
+
+
+def check_int8_mega_moe_eplb(vllm_config) -> None:
+    """Only DeepSeek V4/V4.1 provision physical slots for this INT8 path."""
+    model = vllm_config.model_config
+    hf = getattr(model, "hf_text_config", None) or getattr(model, "hf_config", None)
+    if getattr(hf, "model_type", None) not in (
+        "deepseek_v4",
+        "deepseek_v41",
+        "deepseek_v41_text",
+    ):
+        raise ValueError("SAIL INT8 MegaMoE supports EPLB only for DeepSeek V4/V4.1.")
+
+
 def resolve_expert_dtype(vllm_config) -> str:
     """Routed-expert precision of the checkpoint behind ``vllm_config``.
 
@@ -124,6 +144,8 @@ def resolve_expert_dtype(vllm_config) -> str:
     """
     from vllm_sail.models.deepseek_v41.config import uses_int8_w8a8
 
+    if vllm_config is not None and int8_mega_moe_config.get() is vllm_config:
+        return "int8"
     if uses_int8_w8a8(vllm_config):
         return "int8"
     model_config = getattr(vllm_config, "model_config", None)

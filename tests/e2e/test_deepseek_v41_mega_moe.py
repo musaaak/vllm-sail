@@ -405,6 +405,137 @@ def test_mega_moe_checkpoint_loader_matches_library_transform(monkeypatch):
                 )
 
 
+@pytest.mark.cap80
+def test_deepseek_int8_eplb_graph_replay(monkeypatch, tmp_path):
+    """Exercise an EPLB swap locally or across ranks under torchrun with EP2."""
+    import os
+    from types import SimpleNamespace
+
+    import torch
+    import torch.distributed as dist
+
+    rank = int(os.environ.get("RANK", "0"))
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world not in (1, 2):
+        pytest.skip("requires a single process or torchrun with two ranks")
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    import vllm_sail
+
+    vllm_sail.register_out_of_tree()
+    from vllm.distributed.eplb.eplb_communicator import TorchDistNcclEplbCommunicator
+    from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_MXFP4,
+        MegaMoEActivation,
+    )
+    from vllm.model_executor.models.interfaces import MixtureOfExperts
+
+    from vllm_sail.model_executor.layers.fused_moe.experts import (
+        deep_gemm_mega_moe as mega_moe,
+    )
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                model_type="deepseek_v4", expert_dtype="int8"
+            )
+        ),
+        parallel_config=SimpleNamespace(enable_eplb=True),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    rendezvous = "env://" if world == 2 else (tmp_path / "eplb").as_uri()
+    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=world)
+    group = dist.group.WORLD
+    monkeypatch.setattr(
+        mega_moe, "get_ep_group", lambda: SimpleNamespace(device_group=group)
+    )
+    try:
+        h, i = 2048, 256
+        with torch.device("cuda"):
+            layer = mega_moe.PPUDeepGemmMegaMoEExperts(
+                config,
+                num_experts=4,
+                num_logical_experts=3,
+                num_local_experts=4 // world,
+                experts_start_idx=rank * (4 // world),
+                top_k=1,
+                hidden_size=h,
+                intermediate_size=i,
+                activation=MegaMoEActivation("swiglu", clamp=7.0),
+                weight_format=MEGA_MOE_MXFP4,
+                prefix="model.layers.0.ffn.experts",
+            )
+            hidden = torch.full((16, h), 0.125, dtype=torch.bfloat16)
+            ids = torch.arange(16).remainder(3).view(-1, 1)
+            weights = torch.ones_like(ids, dtype=torch.float32)
+            counts = torch.zeros(1, 4, dtype=torch.int32)
+            mapping = torch.tensor([[[0, 3], [1, -1], [2, -1]]])
+            replicas = torch.tensor([[2, 1, 1]])
+            for expert in range(3):
+                for shard, rows, width in (("w1", i, h), ("w3", i, h), ("w2", h, i)):
+                    bank = "w2" if shard == "w2" else "w13"
+                    value = 1 + expert + int(shard == "w3")
+                    raw = torch.full((rows, width), value, dtype=torch.int8)
+                    scale = torch.full((rows,), (1 + expert) / 512, dtype=torch.float32)
+                    for suffix, src in (("weight", raw), ("weight_scale", scale)):
+                        name = f"{bank}_{suffix}"
+                        loaded = layer.weight_loader(
+                            getattr(layer, name), src, name, shard, expert, True
+                        )
+                        assert loaded == (world == 1 or expert in (0, rank + 1))
+        monkeypatch.setattr(layer, "_synchronize_first_launch", lambda: None)
+        layer.process_weights_after_loading()
+        model = SimpleNamespace(moe_layers=[layer])
+        MixtureOfExperts.set_eplb_state(model, counts, mapping, replicas)
+        layer.eplb_state.should_record_tensor = counts.new_tensor(
+            True, dtype=torch.bool
+        )
+        views = model.expert_weights[0]
+        assert len(views) == 4
+        assert {v.data_ptr() for v in views} == {
+            p.data_ptr() for p in layer.parameters()
+        }
+        if world == 1:
+            for view in views:
+                torch.testing.assert_close(view[0], view[3])
+        reference = layer(hidden, weights, ids)
+        assert torch.isfinite(reference).all() and not torch.equal(
+            reference[1], reference[2]
+        )
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            layer(hidden, weights, ids)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = layer(hidden, weights, ids)
+        # Slots 1 and 2 cross the EP2 boundary. Expert 0 keeps both copies.
+        rearrange_expert_weights_inplace(
+            torch.tensor([[0, 1, 2, 0]]),
+            torch.tensor([[0, 2, 1, 0]]),
+            model.expert_weights,
+            [torch.empty_like(v) for v in views],
+            group,
+            TorchDistNcclEplbCommunicator(group),
+        )
+        mapping.copy_(mapping.new_tensor([[[0, 3], [2, -1], [1, -1]]]))
+        counts.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(output, reference, rtol=0.02, atol=0.01)
+        assert counts.sum().item() == 16 and counts[0, 1:3].tolist() == [5, 5]
+    finally:
+        torch.cuda.synchronize()
+        cache = mega_moe.PPUDeepGemmMegaMoEExperts._symm_buffers
+        for key, buffer in list(cache.items()):
+            if key[0] == id(group):
+                buffer.destroy()
+                del cache[key]
+        dist.destroy_process_group()
+
+
 @pytest.mark.cap89
 def test_mega_moe_main_loader_and_eplb_views(monkeypatch):
     from types import SimpleNamespace

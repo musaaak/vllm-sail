@@ -1126,6 +1126,10 @@ def selector(modules, patch_utils_module):
         PPUDeepseekV4MegaAttnAttention=ppu_fused,
         fused_gate=fake_gate,
     )
+    modules(
+        "vllm.models.deepseek_v41.common.engram",
+        Engram=type("Engram", (), {"forward": lambda self, *args: None}),
+    )
     module = load_patch("vllm_sail/patch/enhancement/models/deepseek_v41.py")
     return SimpleNamespace(
         select=module._select_dsv4_attn_cls,

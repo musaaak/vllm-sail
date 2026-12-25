@@ -171,7 +171,6 @@ presets:
       w8a8_int8:
         env:
           VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: "0"
-          VLLM_SAIL_MINIMAX_M3_MSA: "0"
   tp8:
     variants: [w8a8_int8]
     doc_section: prefill

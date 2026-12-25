@@ -12,6 +12,7 @@ from vllm.models.deepseek_v4.nvidia.flashmla import (
 )
 from vllm.platforms import current_platform
 
+from vllm_sail import envs as sail_envs
 from vllm_sail.models.deepseek_v4.flashmla import (
     DeepseekV4FlashMLAAttention as PPUDeepseekV4FlashMLAAttention,
 )
@@ -359,11 +360,21 @@ def _deepseek_v4_moe_init(self, vllm_config, *args, **kwargs):
         return original(self, vllm_config, *args, **kwargs)
 
     from vllm_sail.utils.deep_gemm_mega import (
+        int8_mega_moe_config,
         mma_type_for_expert_dtype,
         resolve_expert_dtype,
     )
 
     if mma_type_for_expert_dtype(resolve_expert_dtype(vllm_config)) != "int8xint8":
         return original(self, vllm_config, *args, **kwargs)
-    with _expert_dtype_override(vllm_config, "fp4"):
-        return original(self, vllm_config, *args, **kwargs)
+    token = int8_mega_moe_config.set(vllm_config)
+    try:
+        with _expert_dtype_override(vllm_config, "fp4"):
+            return original(self, vllm_config, *args, **kwargs)
+    finally:
+        int8_mega_moe_config.reset(token)
+
+
+# Only import this optional extension for a dedicated eager prefill service.
+if sail_envs.VLLM_SAIL_EPLB_PREFILL_BOOTSTRAP:
+    from . import prefill_eplb as _prefill_eplb  # noqa: F401

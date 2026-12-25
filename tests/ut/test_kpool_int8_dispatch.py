@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -277,3 +278,135 @@ def test_fake_impl_returns_input_buffer(kpool, torch):
     )
 
     assert out is buffer
+
+
+def _run_short_decode(torch, shared, lengths, kv_cache):
+    from tests.support.source import function
+
+    source = "vllm_sail/attention/ops/mla_sparse_kpool.py"
+    decode = SimpleNamespace(
+        per_req_decode_lens=torch.tensor(lengths),
+        decode_is_uniform=max(lengths) == 1,
+        write_max_decode_len=max(lengths),
+    )
+    slots = torch.tensor([3, 4, 5])
+    meta = SimpleNamespace(
+        slot_mapping=slots,
+        num_decode_tokens=3,
+        num_decodes=3,
+        num_prefills=0,
+        max_seq_len=3,
+        decode=decode,
+    )
+    tail = SimpleNamespace(slot_mapping=slots + 10)
+    calls = []
+    ns = dict(
+        torch=torch,
+        DeepseekV32IndexerMetadata=SimpleNamespace,
+        _shared=lambda: shared,
+        _resolve_layer_name=lambda name: name,
+        get_forward_context=lambda: SimpleNamespace(
+            attn_metadata={"k": meta, "tail": tail}
+        ),
+        _decode_update_torch=lambda *args: calls.append(args),
+    )
+    function("vllm_sail/attention/ops/mla_sparse.py", "kv_cache_as_quant_view", ns)
+    function(source, "_kpool_decode_update", ns)
+    run = function(source, "ppu_sparse_attn_indexer_kpool", ns)
+    k = torch.tensor([[0, 1], [2, 3], [4, 5]])
+    result = run(
+        hidden_states=k,
+        k_cache_prefix="k",
+        kv_cache=kv_cache,
+        q_quant=k.to(torch.int8),
+        q_scale=None,
+        k=k,
+        weights=k,
+        quant_block_size=2,
+        scale_fmt=None,
+        topk_tokens=3,
+        head_dim=2,
+        max_pool_len=2,
+        total_seq_lens=3,
+        topk_indices_buffer=torch.empty((3, 3), dtype=torch.int32),
+        skip_k_cache_insert=False,
+        gate_score=k + 10,
+        compress_ape=k,
+        index_kpool=2,
+        positions=torch.tensor([0, 1, 2]),
+        tail_kv_cache=k,
+        tail_prefix="tail",
+    )
+    (args,) = calls
+    return result, args, k
+
+
+def test_ragged_decode_reuses_one_gather_grid_and_local_cache_view():
+    """Check SAIL dispatch on bare CPU. The pin test below checks the actual gather."""
+    import numpy as np
+
+    class Tokens(np.ndarray):
+        def to(self, dtype):
+            return self.astype(dtype)
+
+    cpu = SimpleNamespace(
+        tensor=lambda values: np.asarray(values).view(Tokens),
+        empty=np.empty,
+        int8=np.int8,
+        int32=np.int32,
+    )
+    cache = Mock()
+    grid = object()
+
+    def gather(tokens, pad_value, indices):
+        assert indices is grid
+        return tokens.tolist(), pad_value, tokens.dtype
+
+    shared = SimpleNamespace(
+        _build_decode_gather_indices=Mock(return_value=grid),
+        _gather_decode_tokens_by_request=gather,
+        _fill_short_decode_causal_indices=lambda *args: True,
+    )
+    _, args, _ = _run_short_decode(cpu, shared, [2, 0, 1], cache)
+    cache.unsqueeze.assert_called_once_with(-2)
+    build = shared._build_decode_gather_indices
+    build.assert_called_once()
+    lengths, width = build.call_args.args
+    assert lengths.tolist() == [2, 0, 1]
+    assert width == 2
+    _, _, tail, keys, gates, _, slots, positions, _, _ = args
+    assert keys[:2] == ([[0, 1], [2, 3], [4, 5]], 0)
+    assert gates[:2] == ([[10, 11], [12, 13], [14, 15]], 0)
+    assert slots[:2] == ([3, 4, 5], -1)
+    assert tail[:2] == ([13, 14, 15], -1)
+    assert positions == ([0, 1, 2], -1, np.int32)
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("lengths", [[1, 1, 1], [2, 0, 1]])
+def test_decode_uses_pinned_glm5next_helpers(torch, upstream_source_root, lengths):
+    """Exercise graph warmup and ragged MTP verification through the short path."""
+    from tests.support.source import function
+
+    common = upstream_source_root / "vllm/models/glm5next/common/sparse_indexer.py"
+    helpers = {"torch": torch}
+    for name in (
+        "_build_decode_gather_indices",
+        "_gather_decode_tokens_by_request",
+        "_fill_causal_indices",
+        "_fill_short_decode_causal_indices",
+    ):
+        function(common, name, helpers)
+    shared = SimpleNamespace(**helpers)
+    cache = torch.empty(1, 8, 6, dtype=torch.uint8)
+    result, args, k = _run_short_decode(torch, shared, lengths, cache)
+    assert result.tolist() == [[0, -1, -1], [0, 1, -1], [0, 1, 2]]
+    expected = [[0], [1], [2]] if max(lengths) == 1 else [[0, 1], [-1, -1], [2, -1]]
+    rows = torch.tensor(expected)
+    valid = rows >= 0
+    for index, shift in ((2, 13), (6, 3), (7, 0)):
+        assert torch.equal(args[index], torch.where(valid, rows + shift, -1))
+    for index, shift in ((3, 0), (4, 10)):
+        assert torch.equal(
+            args[index], torch.where(valid[..., None], k[rows] + shift, 0)
+        )

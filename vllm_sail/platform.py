@@ -341,7 +341,9 @@ class PPUPlatform(NvmlCudaPlatform):
                 # INT8 weights require SM80 kernels, not deferred floating-point validation.
                 mma_type = mma_type_for_expert_dtype(expert_dtype)
                 if vllm_config.parallel_config.enable_eplb:
-                    raise ValueError("SAIL INT8 MegaMoE does not yet support EPLB.")
+                    from vllm_sail.utils.deep_gemm_mega import check_int8_mega_moe_eplb
+
+                    check_int8_mega_moe_eplb(vllm_config)
             elif (
                 getattr(config, "expert_dtype", None) in (None, "fp8")
                 and quant_config is not None

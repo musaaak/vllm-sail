@@ -1198,6 +1198,7 @@ def megamoe_platform_gate(modules):
     api = load_patch(_MEGAMOE_API)
     modules(
         "vllm_sail.utils.deep_gemm_mega",
+        check_int8_mega_moe_eplb=api.check_int8_mega_moe_eplb,
         check_mega_moe_supported=lambda *args: calls.append(args),
         resolve_expert_dtype=api.resolve_expert_dtype,
         mma_type_for_expert_dtype=api.mma_type_for_expert_dtype,
@@ -1289,9 +1290,6 @@ def test_platform_gate_selects_int8_only_for_the_deepseek_w8a8_contract(
     )
     config.model_config.hf_config = config.model_config.hf_text_config = hf
     config.quant_config = SimpleNamespace(get_name=lambda: "compressed-tensors")
-    with pytest.raises(ValueError, match="INT8 MegaMoE does not yet support EPLB"):
-        gate(None, config)
-    config.parallel_config.enable_eplb = False
     gate(None, config)
     assert calls == [(("cuda", 0), 2048, 256, "int8xint8")]
 
@@ -1353,6 +1351,8 @@ def test_fp8_megamoe_buffer_matches_kernel_activation():
                 weight_format="fp8_channelwise",
                 num_experts=8,
                 max_num_tokens=32,
+                _workspace_tokens=32,
+                _workspace_mib=0,
                 top_k=2,
                 hidden_size=512,
                 intermediate_size=128,
@@ -1370,24 +1370,30 @@ def test_fp8_megamoe_buffer_matches_kernel_activation():
     ]
 
 
-def test_megamoe_platform_gate_pins_int8_mode_for_int8_experts(megamoe_platform_gate):
+@pytest.mark.parametrize(
+    "model_type", ["deepseek_v4", "deepseek_v41", "deepseek_v41_text"]
+)
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_megamoe_platform_gate_pins_int8_mode_for_int8_experts(
+    megamoe_platform_gate, model_type, enable_eplb
+):
     gate, config, envs, calls = megamoe_platform_gate
     # The configured MXFP4 mode must not leak into an INT8 checkpoint.
     envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE = "fp8xfp4"
-    config.parallel_config.enable_eplb = False
+    config.parallel_config.enable_eplb = enable_eplb
     config.model_config.hf_text_config = SimpleNamespace(
-        model_type="deepseek_v41", hidden_size=5120, expert_dtype="int8"
+        model_type=model_type, hidden_size=5120, expert_dtype="int8"
     )
     gate(None, config)
     assert calls == [(("cuda", 0), 5120, None, "int8xint8")]
 
 
-def test_megamoe_platform_gate_rejects_int8_with_eplb(megamoe_platform_gate):
+def test_megamoe_platform_gate_rejects_other_int8_with_eplb(megamoe_platform_gate):
     gate, config, _, calls = megamoe_platform_gate
     config.model_config.hf_text_config = SimpleNamespace(
-        model_type="deepseek_v41", hidden_size=5120, expert_dtype="int8"
+        model_type="other_moe", hidden_size=5120, expert_dtype="int8"
     )
-    with pytest.raises(ValueError, match="INT8 MegaMoE does not yet support EPLB"):
+    with pytest.raises(ValueError, match="EPLB only for DeepSeek"):
         gate(None, config)
     assert calls == []
 
@@ -1431,7 +1437,10 @@ def test_int8_constructor_normalizes_weight_and_kernel_formats(
     config = SimpleNamespace(
         w8a8=w8a8,
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(expert_dtype="fp4" if w8a8 else "int8")
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v41" if w8a8 else "deepseek_v4",
+                expert_dtype="fp4" if w8a8 else "int8",
+            )
         ),
         parallel_config=SimpleNamespace(enable_eplb=enable_eplb),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
@@ -1449,9 +1458,14 @@ def test_int8_constructor_normalizes_weight_and_kernel_formats(
             "MEGA_MOE_FP8_CHANNELWISE": "fp8_channelwise",
             "MEGA_MOE_FORMATS": api.MEGA_MOE_FORMATS,
             "resolve_expert_dtype": api.resolve_expert_dtype,
+            "check_int8_mega_moe_eplb": api.check_int8_mega_moe_eplb,
             "mma_type_for_expert_dtype": api.mma_type_for_expert_dtype,
             "mega_moe_kernel_kwargs": api.mega_moe_kernel_kwargs,
             "EplbLayerState": SimpleNamespace,
+            "sail_envs": SimpleNamespace(
+                VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE=0,
+                VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB=0,
+            ),
         },
     )
     registered = []
@@ -1472,11 +1486,16 @@ def test_int8_constructor_normalizes_weight_and_kernel_formats(
         prefix="layer.experts",
     )
     if enable_eplb:
-        with pytest.raises(ValueError, match="INT8 MegaMoE does not yet support EPLB"):
+        hf = config.model_config.hf_config
+        original_type = hf.model_type
+        hf.model_type = "other_moe"
+        with pytest.raises(ValueError, match="EPLB only for DeepSeek"):
             init(expert, config, **kwargs)
         assert registered == []
-        return
+        hf.model_type = original_type
     init(expert, config, **kwargs)
+    assert expert._int8_eplb is enable_eplb
+    assert expert.localized is False
     assert expert.weight_format == "int8_channelwise"
     assert expert.mma_type == "int8xint8"
     assert expert.mma_format.is_int8
@@ -1671,8 +1690,11 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
     }
     get_symm_buffer = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.get_symm_buffer", ns)
     forward = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.forward", ns)
+    Expert._run_experts = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}._run_experts", ns)
     expert = Expert(
         max_num_tokens=4,
+        _workspace_tokens=4,
+        _workspace_mib=0,
         _synchronize_first_launch=lambda: calls.append("sync"),
         capture_fn=lambda value: calls.append(("capture", value)),
         eplb_state=SimpleNamespace(logical_to_physical_map=None),
@@ -1973,6 +1995,108 @@ class _MegaTensor:
 
     def to(self, dtype):
         return _MegaTensor(self.values.astype(dtype))
+
+
+@pytest.mark.parametrize("bind_before_transform", [False, True])
+def test_deepseek_int8_eplb_moves_prepared_experts_once(bind_before_transform):
+    """Rebalancing through flat views must move both weights and both scales."""
+    calls = []
+    state = SimpleNamespace(
+        logical_to_physical_map=None,
+        logical_replica_count=[2, 1],
+        expert_load_view=np.zeros(3, dtype=np.int32),
+        should_record_tensor=True,
+        num_unpadded_tokens_tensors=None,
+    )
+    mapping = np.array([[2, 0], [1, -1]])
+    if bind_before_transform:
+        state.logical_to_physical_map = mapping
+
+    def transform(l1, l2):
+        calls.append("transform")
+        return tuple(_MegaTensor(t.values[:, [0, 2, 1, 3]]) for t in l1), l2
+
+    def route(topk_ids, logical_to_physical_map, expert_load_view, **kwargs):
+        assert kwargs["record_enabled"]
+        ids = logical_to_physical_map[topk_ids.values, 0]
+        np.add.at(expert_load_view, ids, 1)
+        return _MegaTensor(ids)
+
+    def dispatch(x, ids, weights, **kwargs):
+        assert kwargs["group_size"] == 0
+        buffer.topk_idx = ids.values
+
+    def kernel(output, l1, l2, workspace, **kwargs):
+        calls.append("kernel")
+        for tensor, reference in zip(l1 + l2, expected, strict=True):
+            np.testing.assert_array_equal(tensor.values[workspace.topk_idx], reference)
+
+    buffer = SimpleNamespace(x=None, x_sf=None, topk_idx=None, topk_weights=None)
+    api = SimpleNamespace(
+        transform_weights_for_mega_moe=transform,
+        mega_moe_pre_dispatch=dispatch,
+        int8_int8_mega_moe=kernel,
+    )
+    ns = dict(
+        torch=SimpleNamespace(
+            int32=np.int32,
+            float32=np.float32,
+            bfloat16="bf16",
+            empty_like=lambda x, dtype: x,
+        ),
+        envs=SimpleNamespace(VLLM_MOE_SKIP_PADDING=False),
+        MEGA_MOE_FP8_CHANNELWISE="fp8_channelwise",
+        MEGA_MOE_INT8_CHANNELWISE="int8_channelwise",
+        mega_moe_api=lambda mode: api,
+        is_weights_pre_processed=lambda: False,
+        eplb_map_to_physical_and_record=route,
+    )
+    methods = {
+        name: function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.{name}", ns)
+        for name in (
+            "_transform_weights",
+            "process_weights_after_loading",
+            "_run_experts",
+            "forward",
+        )
+    }
+    expert = type("Expert", (), methods)()
+    expert.eplb_state = state
+    expert._int8_eplb, expert._transformed = True, False
+    expert.mma_type = "int8xint8"
+    expert.mma_format = MEGA_MOE_FORMATS[expert.mma_type]
+    expert.weight_format = "int8_channelwise"
+    expert.max_num_tokens, expert.capture_fn = 2, None
+    expert._workspace_tokens = expert.max_num_tokens
+    expert._synchronize_first_launch = lambda: None
+    expert.get_symm_buffer = lambda: buffer
+    expert._kernel_kwargs = {}
+    banks = [
+        _MegaTensor((np.arange(8).reshape(2, 4) + 10 * j)[[0, 1, 0]].astype(dtype))
+        for j, dtype in enumerate((np.int8, np.float32, np.int8, np.float32))
+    ]
+    expert.w13_weight, expert.w13_weight_scale = banks[:2]
+    expert.w2_weight, expert.w2_weight_scale = banks[2:]
+    expert.w13_weight.is_meta = False
+    expert.l1_weights, expert.l2_weights = tuple(banks[:2]), tuple(banks[2:])
+    views = [t.values.reshape(3, -1) for t in banks]
+    expected = [v[:2, [0, 2, 1, 3]] for v in views[:2]] + [
+        v[:2].copy() for v in views[2:]
+    ]
+    inputs = (_MegaTensor([0, 1]), _MegaTensor([1, 1]), _MegaTensor([0, 1]))
+    if bind_before_transform:
+        with pytest.raises(RuntimeError, match="prepared weights"):
+            expert.forward(*inputs)
+    expert.process_weights_after_loading()
+    state.logical_to_physical_map = mapping
+    expert.forward(*inputs)
+    for view in views:
+        view[:] = view[[1, 2, 0]]
+    mapping[:] = [[1, 2], [0, -1]]
+    expert.process_weights_after_loading()
+    expert.forward(*inputs)
+    assert calls == ["transform", "kernel", "kernel"]
+    np.testing.assert_array_equal(state.expert_load_view, [1, 2, 1])
 
 
 @pytest.fixture
@@ -2360,3 +2484,55 @@ def test_step5_int8_ignored_tail_keeps_bf16_and_rejects_partial_banks(
         assert result.kwargs["quant_config"] is None
         assert result.kwargs["prefix"] == prefix
         assert config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+
+
+def test_prefill_eplb_requires_global_readiness_and_removes_hooks(modules):
+    from unittest.mock import Mock
+
+    class EplbState:
+        def add_model(self, model, model_config, model_name=None):
+            pass
+
+        def step(self, is_dummy=False, is_profile=False, log_stats=False):
+            pass
+
+    modules("vllm.distributed.eplb.eplb_state", EplbState=EplbState)
+    group = SimpleNamespace(world_size=2, device_group=Mock())
+    group.device_group.rank.return_value = 1
+    modules("vllm.distributed.parallel_state", get_ep_group=lambda: group)
+    modules("vllm.logger", init_logger=lambda name: Mock())
+    modules("vllm.platforms", current_platform=Mock())
+    modules("vllm.utils.gpu_sync_debug", gpu_sync_allowed=Mock())
+    extension = load_patch("vllm_sail/patch/enhancement/models/prefill_eplb.py")
+    boot = extension._Bootstrap()
+    state = Mock(expert_rearrangement_step=1, _sail_prefill_bootstrap=boot)
+    layer = Mock()
+    model = SimpleNamespace(moe_layers=[layer], num_logical_experts=2)
+    ms = Mock(model=model, rebalanced=False, num_committed_layers=0)
+    state.model_states = {"model": ms}
+    state.rearrange.side_effect = lambda: setattr(ms, "rebalanced", True)
+    state._all_ranks_result_ready.side_effect = [False, True]
+    ms._move_to_workspace.side_effect = lambda ep_rank: setattr(ms, "rebalanced", False)
+
+    # A sparse window and a balanced window must both retain native scheduling.
+    extension._pressure = Mock(side_effect=[(100, 2.0), (4096, 1.0), (4096, 1.5)])
+    EplbState.step(state, is_profile=True)
+    assert boot.steps == 0
+    for _ in range(8):
+        EplbState.step(state)
+    state.rearrange.assert_not_called()
+    layer.register_forward_pre_hook.assert_not_called()
+    for _ in range(4):
+        EplbState.step(state)
+    state.rearrange.assert_called_once_with()
+    layer.register_forward_pre_hook.assert_called_once()
+    poll = layer.register_forward_pre_hook.call_args.args[0]
+    poll(layer, ())
+    ms._move_to_workspace.assert_not_called()
+    poll(layer, ())
+    ms._move_to_workspace.assert_called_once_with(ep_rank=1)
+
+    EplbState.step(state)
+    layer.register_forward_pre_hook.return_value.remove.assert_called_once_with()
+    assert state._sail_prefill_bootstrap is None
+    assert not boot.handles

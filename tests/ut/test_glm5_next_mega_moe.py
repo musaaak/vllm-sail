@@ -454,6 +454,10 @@ def public_experts(monkeypatch):
             nn=SimpleNamespace(Module=SimpleNamespace(__init__=lambda self: None))
         ),
         EplbLayerState=SimpleNamespace,
+        sail_envs=SimpleNamespace(
+            VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE=0,
+            VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB=0,
+        ),
     )
     constructor = function(BASE, "PPUDeepGemmMegaMoEExperts.__init__", namespace)
     registrations = []

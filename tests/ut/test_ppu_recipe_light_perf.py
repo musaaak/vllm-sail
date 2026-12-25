@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,7 +16,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts/ci"
 POLICY = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
-BASELINE = ROOT / "tests/e2e/perf/baselines/890p/deepseek-v4.1-flash-light-perf.json"
+PREFILL_KEY = "deepseek-v4.1-flash-tp-prefill-only"
+BASELINE = ROOT / "tests/e2e/perf/baselines/890p" / f"{PREFILL_KEY}-light-perf.json"
 
 
 @pytest.fixture
@@ -34,6 +36,9 @@ def _write_policy(root, recipe_module, kind):
     recipe_path = root / policy["recipe"]
     recipe_path.parent.mkdir(parents=True)
     recipe_doc = recipe_module._load_yaml(ROOT / policy["recipe"])
+    # Reconstruct the two legacy formats without any newer benchmark presets.
+    for name in policy["tiers"]["light_perf"]["presets"]:
+        del recipe_doc["presets"][name]
     cases = [
         "prefill_4k=4096",
         "prefill_16k=16384",
@@ -46,7 +51,6 @@ def _write_policy(root, recipe_module, kind):
         "max_num_seqs": 1,
     }
     if kind == "groups":
-        recipe_doc["presets"].pop("prefill_light_perf", None)
         policy["tiers"]["light_perf"] = {
             "groups": {"prefill": {**limits, "cases": cases}}
         }
@@ -372,18 +376,21 @@ def test_recipe_preset_resolves_only_the_tp_prefill_command(tmp_path, modules):
                 str(POLICY),
                 "--tier",
                 "light_perf",
+                "--preset",
+                "TP_prefill_only",
                 "--model-dir",
                 str(tmp_path),
             ],
             text=True,
         )
     )
-    assert resolved["preset"] == policy["tiers"]["light_perf"]["preset"]
+    assert resolved["preset"] == "TP_prefill_only"
+    assert resolved["preset"] in policy["tiers"]["light_perf"]["presets"]
     prefill = resolved["argv"]
     assert (
         prefill
         == recipe.resolve_recipe(
-            ROOT / policy["recipe"], preset="prefill_light_perf", model_dir=tmp_path
+            ROOT / policy["recipe"], preset="TP_prefill_only", model_dir=tmp_path
         )["argv"]
     )
     assert prefill[:5] == ["vllm", "bench", "forward", "--model", str(tmp_path)]
@@ -398,6 +405,7 @@ def test_recipe_preset_resolves_only_the_tp_prefill_command(tmp_path, modules):
     assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
         "prefill_4k=4096",
         "prefill_16k=16384",
+        "prefill_32k=32768",
         "prefill_64k=65536",
         "prefill_100k=102400",
     ]
@@ -412,7 +420,7 @@ def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
     model_recipe = tmp_path / "prefill.yaml"
     model_recipe.write_text(yaml.safe_dump(doc))
     policy["recipe"] = model_recipe.name
-    with pytest.raises(recipe.ValidationError, match="requires a TP recipe"):
+    with pytest.raises(recipe.ValidationError, match="TP requires tensor parallelism"):
         recipe.validate_policy_structure(
             policy, context="light_perf", base_dir=tmp_path
         )
@@ -420,7 +428,7 @@ def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
 
 def test_variant_command_overrides_preset_command(tmp_path, modules):
     recipe, _ = modules
-    model = ROOT / recipe._load_yaml(POLICY)["recipe"]
+    model, _ = _write_policy(tmp_path, recipe, "preset")
     doc = recipe._load_yaml(model)
     preset = doc["presets"]["prefill_light_perf"]
     command = [
@@ -476,10 +484,11 @@ def test_variant_command_overrides_preset_command(tmp_path, modules):
 )
 @pytest.mark.parametrize("variant_override", [False, True])
 def test_prefill_preset_rejects_invalid_command(
-    modules, command, error, variant_override
+    tmp_path, modules, command, error, variant_override
 ):
     recipe, _ = modules
-    doc = recipe._load_yaml(ROOT / recipe._load_yaml(POLICY)["recipe"])
+    model, _ = _write_policy(tmp_path, recipe, "preset")
+    doc = recipe._load_yaml(model)
     preset = doc["presets"]["prefill_light_perf"]
     if variant_override:
         preset["variant_overrides"] = {"default": {"command": command}}
@@ -570,6 +579,11 @@ def test_run_light_perf_with_both_policy_formats(
     recipe_path, policy_path = _write_policy(source, recipe, kind)
     monkeypatch.setattr(recipe, "REPO_ROOT", source)
     baseline = json.loads(BASELINE.read_text())
+    # Legacy policies use their original four prompts.
+    baseline["metrics"] = {
+        name: baseline["metrics"][name]
+        for name in ("prefill_4k", "prefill_16k", "prefill_64k", "prefill_100k")
+    }
     baseline["config"] = {"sdk_sha256": "e" * 64, "torch_sha256": "d" * 64}
     for metric in baseline["metrics"].values():
         metric["cv"] = 0
@@ -589,7 +603,9 @@ def test_run_light_perf_with_both_policy_formats(
             "quantization_config": {"quant_method": "mxfp4"},
         },
     )
-    baseline_path = tmp_path / BASELINE.relative_to(ROOT)
+    baseline_path = (
+        tmp_path / BASELINE.parent.relative_to(ROOT) / f"{POLICY.stem}-light-perf.json"
+    )
     baseline_path.parent.mkdir(parents=True)
     if not capture:
         runner.write_json(baseline_path, baseline)
@@ -748,12 +764,18 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         ROOT / policy["recipe"],
         policy_path=POLICY,
         tier="light_perf",
+        preset="TP_prefill_only",
         model_dir=checkpoint,
     )
 
     def add_forward_args(parser):
         for flag, value, _ in recipe._parse_flag_entries(resolved["flags"]):
-            parser.add_argument(flag, action="store_true" if value is None else "store")
+            if flag == "--max-num-batched-tokens":
+                parser.add_argument(flag, type=int)
+            else:
+                parser.add_argument(
+                    flag, action="store_true" if value is None else "store"
+                )
         for flag in (
             "--model",
             "--seed",
@@ -766,6 +788,15 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         parser.add_argument("--iters", type=int)
         parser.add_argument("--samples", type=int)
         parser.add_argument("--case", action="append")
+
+    @dataclass
+    class PrefillRequest:
+        query_len: int
+        prefix_hit = False
+
+    def parse_prefill(raw):
+        name, _, length = raw.partition("=")
+        return SimpleNamespace(name=name, requests=[PrefillRequest(int(length))])
 
     imports = {
         "torch": SimpleNamespace(
@@ -784,11 +815,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         "vllm.utils.argparse_utils": SimpleNamespace(
             FlexibleArgumentParser=argparse.ArgumentParser
         ),
-        "vllm.benchmarks.forward.shapes": SimpleNamespace(
-            parse_case=lambda raw: SimpleNamespace(
-                name=raw.partition("=")[0], requests=[]
-            )
-        ),
+        "vllm.benchmarks.forward.shapes": SimpleNamespace(parse_case=parse_prefill),
     }
     for name, module in imports.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -804,6 +831,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
     args = SimpleNamespace(
         recipe=ROOT / policy["recipe"],
         policy=POLICY,
+        preset="TP_prefill_only",
         results_dir=tmp_path / "results",
         image_stack=image_stack,
         capture_baseline=capture,
@@ -839,12 +867,14 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         *resolved["argv"],
     ]
     assert launch.call_args.kwargs["cwd"] == args.results_dir
+    tokens = {f"prefill_{n}k": n * 1024 for n in (4, 16, 32, 64, 100)}
     measurements.assert_called_once_with(
-        args.results_dir / "prefill.json",
-        dict.fromkeys(baseline["metrics"], []),
+        args.results_dir / "forward.json",
+        {name: [{"query_len": n}] for name, n in tokens.items()},
         8,
         routing="zipf",
         sample_count=100,
+        expected_tokens=tokens,
     )
     summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
@@ -990,7 +1020,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     private = tmp_path / "private"
     (private / "results").mkdir(parents=True)
     runner.write_json(private / "results/summary.json", report)
-    public = tmp_path / "ppu-recipe-light_perf-deepseek-v4.1-flash-123-1"
+    public = tmp_path / f"ppu-recipe-light_perf-{PREFILL_KEY}-123-1"
     public.mkdir()
     summary = tmp_path / "step-summary.md"
     for key, value in {
@@ -1008,7 +1038,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
         "NOTIFY_LEGACY_RESULT": "skipped",
         "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"}]}',
         "NOTIFY_LEGACY_MATRIX": "",
-        "NOTIFY_LIGHT_PERF_MODELS": "deepseek-v4.1-flash,atlas",
+        "NOTIFY_LIGHT_PERF_MODELS": f"{PREFILL_KEY},atlas",
     }.items():
         monkeypatch.setenv(key, value)
     assert runner.publish() == 0
@@ -1017,9 +1047,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     assert "Baseline configuration differs in torch_sha256." in summary.read_text()
 
     recipe_job = "Recipe model sanity & micro-E2E / Model sanity & micro-E2E atlas"
-    light_perf_job = (
-        "Lightweight Performance Regression / Light perf deepseek-v4.1-flash"
-    )
+    light_perf_job = f"Lightweight Performance Regression / Light perf {PREFILL_KEY}"
     atlas_perf_job = "Lightweight Performance Regression / Light perf atlas"
     artifact = tmp_path / "ppu-recipe-model_sanity-atlas-123-1"
     artifact.mkdir()
@@ -1051,13 +1079,13 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     rows = report["results"]
     assert [(row["model"], row["status"]) for row in rows] == [
         ("atlas", "pass"),
-        ("deepseek-v4.1-flash-light-perf", "fail"),
+        (f"{PREFILL_KEY}-light-perf", "fail"),
         ("atlas-light-perf", "pass"),
     ]
     markdown = make_payload(report, {}, 0, version="main")["markdown"]
     assert markdown["title"] == "[vllm-sail | main] PPU Nightly 晨报"
     assert (
-        "`deepseek-v4.1-flash-light-perf` · lightweight performance regression"
+        f"`{PREFILL_KEY}-light-perf` · lightweight performance regression"
         in markdown["text"]
     )
     assert "actions/runs/123/job/202" in markdown["text"]
@@ -1288,7 +1316,16 @@ def test_nightly_selection(
     }
     subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env, check=True)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert values["light_perf_models"] == (POLICY.stem if light_perf else "")
+    if light_perf:
+        jobs = json.loads(values["light_perf_matrix"])["include"]
+        slugs = list(dict.fromkeys(Path(job["policy_path"]).stem for job in jobs))
+        assert values["light_perf_models"] == ",".join(slugs)
+        if models.startswith("light_perf:"):
+            assert slugs == [models.removeprefix("light_perf:")]
+        else:
+            assert POLICY.stem in slugs
+    else:
+        assert values["light_perf_models"] == ""
     assert bool(values.get("light_perf_keys")) == light_perf
     if models.startswith("light_perf:"):
         assert not values.get("matrix") and values.get("run_recipe") != "true"

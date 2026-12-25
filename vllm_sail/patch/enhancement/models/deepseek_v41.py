@@ -158,3 +158,50 @@ def _rebind_scale_aliases():
 
 
 _rebind_scale_aliases()
+
+
+_ENGRAM_MODULE = "vllm.models.deepseek_v41.common.engram"
+
+
+@patch(
+    _ENGRAM_MODULE,
+    "Engram.forward",
+    reason="Limit the resident WKV output for long V4.1 prefills on PPU.",
+    remove_when="Engram supports a configurable upper bound on WKV projection rows.",
+)
+def _engram_forward(self, hidden_states, hash_ids, token_mask=None):
+    import torch
+
+    from vllm_sail import envs as sail_envs
+    from vllm_sail.models.deepseek_v41.config import int8_w8a8_enabled
+
+    limit = sail_envs.VLLM_SAIL_V41_PROJECTION_CHUNK_SIZE
+    if (
+        limit <= 0
+        or hidden_states.shape[0] <= limit
+        or not current_platform.is_ppu()
+        or not int8_w8a8_enabled()
+        or self.use_sequence_parallel
+        or self._batch is not None
+        or self.embed_tokens.tp_size != 1
+        or self._gather_columns is not None
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        original = getattr(_engram_forward, PATCH_MARKER)[
+            f"{_ENGRAM_MODULE}.Engram.forward"
+        ]
+        return original(self, hidden_states, hash_ids, token_mask)
+
+    logger.info_once("V4.1 tiled Engram WKV: %d rows", limit)
+    # Run the asynchronous lookup and any DP exchange once for the full step.
+    rows = self.embed(hash_ids).flatten(-2)
+    assert hidden_states.shape[0] == hash_ids.shape[0] == rows.shape[0]
+    out = torch.empty_like(hidden_states)
+    for start in range(0, rows.shape[0], limit):
+        sl = slice(start, start + limit)
+        mask = token_mask[sl] if token_mask is not None else None
+        kv = self.wkv(rows[sl])
+        out[sl].copy_(self._post_wkv(hidden_states[sl], kv, mask, kv.shape[0]))
+        del kv
+    return out

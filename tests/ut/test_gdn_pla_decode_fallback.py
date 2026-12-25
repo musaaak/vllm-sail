@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device-free dispatch tests for GDN and KDA after a PLA instantiation miss.
+"""Device-free dispatch tests for GDN and KDA with a PLA kernel available.
 
-The PLA fast path wraps the external CUDA kernel in ``try/except RuntimeError``.
-On a ``"No kernel instantiation"`` miss it may fall back to the in-function
-Triton kernel, whose state write-back reads
+Unsupported GDN dtypes bypass PLA. A ``"No kernel instantiation"`` miss can
+also fall back to the Triton kernel, whose state write-back reads
 ``ssm_state_indices[i_n * stride_indices_seq + i_t]`` with a *unit* per-token
 stride. These tests pin the fallback's shape handling:
 
@@ -88,6 +87,10 @@ def _miss(*args):
     raise RuntimeError(MISS)
 
 
+def _unexpected_pla(*args):
+    pytest.fail("Unsupported decode dtypes must bypass PLA")
+
+
 def _run(
     modules,
     pla_k_last,
@@ -98,12 +101,13 @@ def _run(
     cu_seqlens=None,
     is_kda=False,
     capturing=False,
+    qkv_dtypes=("bf16", "bf16", "bf16"),
+    state_dtype="fp32",
 ):
-    """Extract the body with a faked PLA kernel and drive an FP32 decode call.
+    """Extract the body with a faked PLA kernel.
 
-    The tensor shapes and dtypes satisfy every static gating condition (FP32
-    state, int32 indices, ``K == V == 128``), so control always reaches the
-    ``cuda_k_last`` call. With offsets, ``T`` is the flattened token count.
+    By default BF16 activations satisfy the PLA dtype check. With offsets,
+    ``T`` is the flattened token count.
     Returns ``(result, state, launches)`` where ``launches`` records every
     Triton kernel launch, so a test can assert whether the fallback ran.
     """
@@ -119,6 +123,8 @@ def _run(
     )
     namespace = {
         "torch": NS(
+            float16="fp16",
+            bfloat16="bf16",
             float32="fp32",
             int32="int32",
             cuda=NS(is_current_stream_capturing=lambda: capturing),
@@ -138,10 +144,10 @@ def _run(
     gate_shape = (4, 128) if is_kda else (4,)
     a_log, dt_bias = Tensor((4,)), Tensor(gate_shape)
     a, b = Tensor((tokens, *gate_shape)), Tensor((tokens, 4))
-    q = Tensor((1, tokens, 2, 128))
-    k = Tensor((1, tokens, 2, 128))
-    v = Tensor((1, tokens, 4, 128))
-    initial_state = Tensor((tokens + 1, 4, 128, 128), "fp32")
+    q = Tensor((1, tokens, 2, 128), qkv_dtypes[0])
+    k = Tensor((1, tokens, 2, 128), qkv_dtypes[1])
+    v = Tensor((1, tokens, 4, 128), qkv_dtypes[2])
+    initial_state = Tensor((tokens + 1, 4, 128, 128), state_dtype)
     result = function(PATCH, NAME, namespace)(
         a_log,
         a,
@@ -159,15 +165,77 @@ def _run(
     return result, initial_state, launches
 
 
-def test_pla_success_returns_without_triton(modules):
+@pytest.mark.parametrize(
+    ("dtype", "state_dtype", "is_kda"),
+    [
+        ("bf16", "fp32", False),
+        ("bf16", "bf16", False),
+        ("fp16", "fp32", False),
+        ("fp32", "fp32", True),
+    ],
+)
+def test_pla_success_returns_without_triton(modules, dtype, state_dtype, is_kda):
     """A satisfied PLA call returns its result without the Triton fallback."""
     sentinel = object()
 
-    result, state, launches = _run(modules, lambda *args: sentinel)
+    result, state, launches = _run(
+        modules,
+        lambda *args: sentinel,
+        is_kda=is_kda,
+        qkv_dtypes=(dtype,) * 3,
+        state_dtype=state_dtype,
+    )
     out, final_state = result
     assert out is sentinel  # PLA fast-path result is returned unchanged
     assert final_state is state
     assert launches == []  # the Triton fallback did not run
+
+
+def test_kda_bf16_state_uses_triton(modules):
+    (_, final_state), state, launches = _run(
+        modules, _unexpected_pla, is_kda=True, state_dtype="bf16"
+    )
+    assert final_state is state
+    assert len(launches) == 1
+
+
+@pytest.mark.parametrize(
+    "dtypes", [("fp32",) * 3, ("bf16", "fp16", "bf16"), ("fp16", "fp16", "bf16")]
+)
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dtype_bypass_uses_active_rows(modules, dtypes, shape):
+    (_, final_state), state, launches = _run(
+        modules,
+        _unexpected_pla,
+        qkv_dtypes=dtypes,
+        indices=Tensor(shape, "int32"),
+        cu_seqlens=Offsets([0, 2, 3]),
+        capturing=True,
+    )
+    assert final_state is state
+    [(_, kwargs)] = launches
+    assert kwargs["ssm_state_indices"].shape == (2, 3)
+    assert tuple(kwargs[key].dtype for key in ("q", "k", "v")) == dtypes
+
+
+@pytest.mark.parametrize(
+    ("indices", "spec"),
+    [
+        (Tensor((1,), "int32"), False),
+        (Tensor((2, 1), "int32"), True),
+        (Tensor((2, 2), "int32", strides=(1, 0)), True),
+    ],
+)
+def test_dtype_bypass_rejects_unsafe_indices(modules, indices, spec):
+    with pytest.raises(ValueError, match="GDN state indices"):
+        _run(
+            modules,
+            _unexpected_pla,
+            qkv_dtypes=("fp32",) * 3,
+            indices=indices,
+            cu_seqlens=Offsets([0, 2, 3]),
+            num_accepted_tokens=Tensor((2,), "int32") if spec else None,
+        )
 
 
 def test_other_runtime_error_propagates(modules):

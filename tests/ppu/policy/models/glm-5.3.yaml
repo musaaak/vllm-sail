@@ -17,6 +17,8 @@ tiers:
     probe:
       prompt: "Compute 6 * 7 and reply with the integer only."
       max_tokens: 16
+      # Exercise long sparse MLA prefill as well as the short chat probe.
+      long_prefill_tokens: 8192
       temperature: 0.0
   model_sanity:
     stages:

@@ -71,6 +71,7 @@ from vllm_sail.attention.ops.mla_sparse import (
     _paged_decode_rows,
     _scatter_indexer_int8_cache,
     indexer_k_quant_and_cache_int8,
+    kv_cache_as_quant_view,
 )
 from vllm_sail.models.glm5_next.ops.kpool_quant import rotate128
 
@@ -459,32 +460,13 @@ def _kpool_decode_update(
         lmax = int(decode_metadata.decode_lens.max().item())
 
     if not use_uniform:
-        scatter_idx = shared._build_decode_scatter_indices(
-            group_lens, num_requests, num_decode_tokens
-        )
-        dec_k = shared._scatter_decode_tokens_by_request(
-            k[:num_decode_tokens], 0, num_requests, lmax, scatter_idx
-        )
-        dec_gate = shared._scatter_decode_tokens_by_request(
-            gate_score[:num_decode_tokens], 0, num_requests, lmax, scatter_idx
-        )
-        dec_slot = shared._scatter_decode_tokens_by_request(
-            slot_mapping[:num_decode_tokens], -1, num_requests, lmax, scatter_idx
-        )
-        dec_pos = shared._scatter_decode_tokens_by_request(
-            positions[:num_decode_tokens].to(torch.int32),
-            -1,
-            num_requests,
-            lmax,
-            scatter_idx,
-        )
-        dec_tail = shared._scatter_decode_tokens_by_request(
-            tail_meta.slot_mapping[:num_decode_tokens],
-            -1,
-            num_requests,
-            lmax,
-            scatter_idx,
-        )
+        gather_idx = shared._build_decode_gather_indices(group_lens, lmax)
+        gather = shared._gather_decode_tokens_by_request
+        dec_k = gather(k[:num_decode_tokens], 0, gather_idx)
+        dec_gate = gather(gate_score[:num_decode_tokens], 0, gather_idx)
+        dec_slot = gather(slot_mapping[:num_decode_tokens], -1, gather_idx)
+        dec_pos = gather(positions[:num_decode_tokens].to(torch.int32), -1, gather_idx)
+        dec_tail = gather(tail_meta.slot_mapping[:num_decode_tokens], -1, gather_idx)
     else:
         next_n = num_decode_tokens // num_requests
         shape = (num_requests, next_n)
@@ -912,7 +894,7 @@ def ppu_sparse_attn_indexer_kpool(
     if meta.num_decodes > 0:
         decode_metadata = meta.decode
         assert decode_metadata is not None
-        kv_cache_view = shared.kv_cache_as_quant_view(kv_cache, head_dim, False)
+        kv_cache_view = kv_cache_as_quant_view(kv_cache, head_dim, False)
 
         if (
             index_kpool > 1

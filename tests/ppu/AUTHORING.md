@@ -109,6 +109,9 @@ slot—empty or no-op placeholder declarations are rejected by validation.
 
 ### Light Perf
 
+See [Adding a Light Perf model](LIGHT_PERF.md) for the DeepSeek-V4.1-Flash
+example, capacity checks and baseline promotion.
+
 Use flat preset names with a `TP_` or `DEP_` prefix and a scenario from
 `prefill_only`, `decode_only`, `mixed`, `cached`, `chunked` or `verify`.
 Declare the ordered list in `tiers.light_perf.presets` on the model policy.
@@ -202,6 +205,13 @@ CI runners. Promotion follows three tiers:
    - The preset covers a distinct operator, parallelism, or feature execution path
      (for example, TP4 without MTP `prefill` vs TP8 with MTP `decode`, or single-node
      DP+EP).
+   For long-prefill coverage, set `tiers.fast_sanity.probe.long_prefill_tokens`
+   to an integer from 1 to 65536 below the model context limit. Fast sanity
+   sends one extra token-ID completion on the same server after the short chat
+   request. GLM-5.3 and GLM-5.3-Flash use 8192 input tokens and one generated
+   token. This checks request length and generation. Verify actual ShardQ
+   exchanges and accuracy separately with full weights.
+
    The single-node CI selector (`scripts/ci/ppu_e2e_select.py`) automatically skips
    `nodes > 1`, `pd_disagg`, and policies exceeding the single-node limits of 8
    devices on Zhenwu M890 or 16 on Zhenwu 810E. Keep variants catalog-only until
